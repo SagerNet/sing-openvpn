@@ -7,9 +7,9 @@ import (
 )
 
 type peerRoute struct {
-	peerAddress string
-	username    string
-	session     *tlsPeerSession
+	username string
+	session  *tlsPeerSession
+	queue    OutboundQueue
 }
 
 type peerRouteRegistry struct {
@@ -34,16 +34,16 @@ func newPeerRouteRegistry() *peerRouteRegistry {
 	}
 }
 
-func (r *peerRouteRegistry) Register(address netip.Addr, peerAddress string, username string, session *tlsPeerSession) {
-	if !address.IsValid() || peerAddress == "" {
+func (r *peerRouteRegistry) Register(address netip.Addr, username string, session *tlsPeerSession, queue OutboundQueue) {
+	if !address.IsValid() {
 		return
 	}
 	r.access.Lock()
 	defer r.access.Unlock()
 	r.routes[address] = peerRoute{
-		peerAddress: peerAddress,
-		username:    username,
-		session:     session,
+		username: username,
+		session:  session,
+		queue:    queue,
 	}
 }
 
@@ -60,6 +60,12 @@ func (r *peerRouteRegistry) Username(address netip.Addr) string {
 	r.access.RLock()
 	defer r.access.RUnlock()
 	return r.routes[address].username
+}
+
+func (r *peerRouteRegistry) Lookup(destination netip.Addr) peerRoute {
+	r.access.RLock()
+	defer r.access.RUnlock()
+	return r.routes[destination]
 }
 
 func (r *peerRouteRegistry) LookupPackets(ipPackets [][]byte) []peerRouteLookup {
