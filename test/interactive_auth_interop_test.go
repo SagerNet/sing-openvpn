@@ -305,6 +305,42 @@ func TestOpenVPNInteropInteractiveStaticChallenge(t *testing.T) {
 	waitForNoChallenge(t, client, 10*time.Second)
 }
 
+func TestOpenVPNInteropInteractiveUserPass(t *testing.T) {
+	t.Parallel()
+	env := requireInteropEnvironmentVersion(t, openVPNInteropDefaultVersion)
+	server := startInteractiveAuthServer(t, env, func(data *tlsServerTemplateData) {
+		data.RequireUserPass = true
+		data.AuthScriptPath = filepath.ToSlash(filepath.Join(openVPNInteropRoot, "scripts", "check_userpass.sh"))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	clientOptions := server.clientOptions(ctx)
+	clientOptions.Authentication.Password = ""
+	clientOptions.Authentication.AuthRetry = "interact"
+	client := startInteractiveAuthClient(t, clientOptions)
+
+	challenge := waitForChallengeMatching(t, client, "ordinary credentials", 20*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeCredentials
+	})
+	if challenge.Username != "test-user" || challenge.SecretMessage != "" {
+		t.Fatal("expected an ordinary credentials prompt for the configured username")
+	}
+	err := client.CompleteChallenge(challenge.ID, openvpn.ChallengeResponse{Password: "incorrect"})
+	if err != nil {
+		t.Fatalf("complete first credentials challenge: %v", err)
+	}
+
+	retry := waitForChallengeMatching(t, client, "retried credentials", 30*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeCredentials && candidate.ID != challenge.ID && candidate.PreviousError != ""
+	})
+	err = client.CompleteChallenge(retry.ID, openvpn.ChallengeResponse{Password: "test-password"})
+	if err != nil {
+		t.Fatalf("complete retry credentials challenge: %v", err)
+	}
+	waitForClientIfconfig(t, client, 30*time.Second)
+	waitForNoChallenge(t, client, 10*time.Second)
+}
+
 func TestOpenVPNInteropInteractiveCredentialsWithStaticChallenge(t *testing.T) {
 	t.Parallel()
 	env := requireInteropEnvironmentVersion(t, openVPNInteropDefaultVersion)

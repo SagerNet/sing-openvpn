@@ -123,6 +123,10 @@ func (c *Client) acquireSessionCredentials(ctx context.Context, useActiveAuthTok
 	}
 	authentication := c.options.Authentication
 	if authentication.StaticChallenge == "" {
+		if resolveAuthRetryMode(authentication.AuthRetry) == AuthRetryModeInteract &&
+			authentication.Username != "" && authentication.Password == "" {
+			return c.acquireInteractiveUserPass(ctx, authentication.Username)
+		}
 		c.stageCredentials(authentication.Username, authentication.Password, false)
 		return nil
 	}
@@ -159,6 +163,28 @@ func (c *Client) acquireSessionCredentials(ctx context.Context, useActiveAuthTok
 	encodedResponse := base64.StdEncoding.EncodeToString([]byte(response.Secret))
 	c.stageCredentials(username, "SCRV1:"+encodedPassword+":"+encodedResponse, true)
 	return nil
+}
+
+// Ask the frontend for ordinary credentials, without SCRV1 challenge encoding.
+func (c *Client) acquireInteractiveUserPass(ctx context.Context, username string) error {
+	for {
+		response, err := c.awaitChallengeResponse(ctx, Challenge{
+			Kind:     ChallengeCredentials,
+			Username: username,
+		})
+		if err != nil {
+			return err
+		}
+		if response.Username != "" {
+			username = response.Username
+		}
+		if username == "" || response.Password == "" {
+			c.notePreviousAuthFailure("Username and password are required")
+			continue
+		}
+		c.stageCredentials(username, response.Password, true)
+		return nil
+	}
 }
 
 func (c *Client) interceptAuthChallenge(ctx context.Context, sessionErr error) (bool, error) {
@@ -203,6 +229,21 @@ func (c *Client) interceptAuthChallenge(ctx context.Context, sessionErr error) (
 	_, isTokenFailure := E.Cast[*AuthTokenAuthenticationFailedError](sessionErr)
 	if isTokenFailure {
 		return false, nil
+	}
+	authentication := c.options.Authentication
+	rejected := c.loadStagedCredentials()
+	if resolveAuthRetryMode(authentication.AuthRetry) == AuthRetryModeInteract &&
+		authentication.StaticChallenge == "" && authentication.Username != "" {
+		c.purgeStagedCredentials()
+		c.notePreviousAuthFailure(interactiveAuthFailureReason(sessionErr))
+		username := rejected.username
+		if username == "" {
+			username = authentication.Username
+		}
+		if err := c.acquireInteractiveUserPass(ctx, username); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if !c.lastSentCredentialsInteractive() {
 		return false, nil
