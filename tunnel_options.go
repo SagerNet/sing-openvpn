@@ -116,45 +116,20 @@ func buildInitialTunnelConfiguration(options ClientOptions) TunnelConfiguration 
 }
 
 func cloneTunnelConfiguration(configuration TunnelConfiguration) TunnelConfiguration {
-	cloned := TunnelConfiguration{
-		DevType:              configuration.DevType,
-		Topology:             configuration.Topology,
-		TunMTU:               configuration.TunMTU,
-		LocalIPv4:            slices.Clone(configuration.LocalIPv4),
-		LocalIPv6:            slices.Clone(configuration.LocalIPv6),
-		VPNGateway:           configuration.VPNGateway,
-		VPNGatewayIPv6:       configuration.VPNGatewayIPv6,
-		RouteGateway:         configuration.RouteGateway,
-		IPv4Routes:           slices.Clone(configuration.IPv4Routes),
-		IPv6Routes:           slices.Clone(configuration.IPv6Routes),
-		ExcludedIPv4Routes:   slices.Clone(configuration.ExcludedIPv4Routes),
-		ExcludedIPv6Routes:   slices.Clone(configuration.ExcludedIPv6Routes),
-		DNS:                  slices.Clone(configuration.DNS),
-		DNSServers:           cloneTunnelDNSServers(configuration.DNSServers),
-		DHCPOptions:          slices.Clone(configuration.DHCPOptions),
-		SearchDomains:        slices.Clone(configuration.SearchDomains),
-		DNSRoutes:            slices.Clone(configuration.DNSRoutes),
-		BlockIPv6:            configuration.BlockIPv6,
-		BlockOutsideDNS:      configuration.BlockOutsideDNS,
-		RedirectGateway:      configuration.RedirectGateway,
-		RedirectGatewayFlags: slices.Clone(configuration.RedirectGatewayFlags),
-		RedirectPrivate:      configuration.RedirectPrivate,
-		RouteMetric:          configuration.RouteMetric,
-		PingInterval:         configuration.PingInterval,
-		PingRestart:          configuration.PingRestart,
-		AuthToken:            configuration.AuthToken,
-		AuthTokenUser:        configuration.AuthTokenUser,
-		ExplicitExitNotify:   configuration.ExplicitExitNotify,
-		SelectedCipher:       configuration.SelectedCipher,
-		SelectedAuth:         configuration.SelectedAuth,
-		ProtocolFlags:        slices.Clone(configuration.ProtocolFlags),
-		KeyDerivation:        configuration.KeyDerivation,
-		InactiveTimeout:      configuration.InactiveTimeout,
-		InactiveMinimumBytes: configuration.InactiveMinimumBytes,
-		SessionTimeout:       configuration.SessionTimeout,
-		PingExit:             configuration.PingExit,
-		PingTimerRemote:      configuration.PingTimerRemote,
-	}
+	cloned := configuration
+	cloned.LocalIPv4 = slices.Clone(configuration.LocalIPv4)
+	cloned.LocalIPv6 = slices.Clone(configuration.LocalIPv6)
+	cloned.IPv4Routes = slices.Clone(configuration.IPv4Routes)
+	cloned.IPv6Routes = slices.Clone(configuration.IPv6Routes)
+	cloned.ExcludedIPv4Routes = slices.Clone(configuration.ExcludedIPv4Routes)
+	cloned.ExcludedIPv6Routes = slices.Clone(configuration.ExcludedIPv6Routes)
+	cloned.DNS = slices.Clone(configuration.DNS)
+	cloned.DNSServers = cloneTunnelDNSServers(configuration.DNSServers)
+	cloned.DHCPOptions = slices.Clone(configuration.DHCPOptions)
+	cloned.SearchDomains = slices.Clone(configuration.SearchDomains)
+	cloned.DNSRoutes = slices.Clone(configuration.DNSRoutes)
+	cloned.RedirectGatewayFlags = slices.Clone(configuration.RedirectGatewayFlags)
+	cloned.ProtocolFlags = slices.Clone(configuration.ProtocolFlags)
 	if configuration.PeerID != nil {
 		peerIDCopy := *configuration.PeerID
 		cloned.PeerID = &peerIDCopy

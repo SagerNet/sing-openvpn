@@ -42,11 +42,6 @@ type pendingChallengeState struct {
 	cancel    func()
 }
 
-type challengeResponseCompletion struct {
-	response     ChallengeResponse
-	acknowledged chan struct{}
-}
-
 func newChallengeID() string {
 	identifier := make([]byte, 8)
 	_, _ = rand.Read(identifier)
@@ -70,133 +65,116 @@ func (c *Client) ChallengeUpdated() <-chan struct{} {
 }
 
 func (c *Client) CompleteChallenge(challengeID string, response ChallengeResponse) error {
-	c.authentication.access.Lock()
-	pending := c.authentication.pendingChallenge
-	if pending == nil || pending.challenge.ID != challengeID {
-		c.authentication.access.Unlock()
-		return ErrNoPendingChallenge
+	pending, err := c.authentication.takeChallenge(challengeID, true)
+	if err != nil {
+		return err
 	}
-	if pending.complete == nil {
-		c.authentication.access.Unlock()
-		return ErrChallengeNotAnswerable
-	}
-	c.authentication.pendingChallenge = nil
-	c.signalChallengeUpdatedLocked()
-	c.authentication.access.Unlock()
 	return pending.complete(response)
 }
 
 func (c *Client) CancelChallenge(challengeID string) error {
-	c.authentication.access.Lock()
-	pending := c.authentication.pendingChallenge
-	if pending == nil || pending.challenge.ID != challengeID {
-		c.authentication.access.Unlock()
-		return ErrNoPendingChallenge
+	pending, err := c.authentication.takeChallenge(challengeID, false)
+	if err != nil {
+		return err
 	}
-	c.authentication.pendingChallenge = nil
-	c.signalChallengeUpdatedLocked()
-	c.authentication.access.Unlock()
 	pending.cancel()
 	return nil
 }
 
-func (c *Client) publishChallenge(state *pendingChallengeState) {
-	c.authentication.access.Lock()
-	if c.authentication.closed {
-		c.authentication.access.Unlock()
+func (a *clientAuthenticationSession) takeChallenge(challengeID string, requireAnswer bool) (*pendingChallengeState, error) {
+	a.access.Lock()
+	defer a.access.Unlock()
+	pending := a.pendingChallenge
+	if pending == nil || pending.challenge.ID != challengeID {
+		return nil, ErrNoPendingChallenge
+	}
+	if requireAnswer && pending.complete == nil {
+		return nil, ErrChallengeNotAnswerable
+	}
+	a.pendingChallenge = nil
+	a.signalChallengeUpdatedLocked()
+	return pending, nil
+}
+
+func (a *clientAuthenticationSession) publishChallenge(state *pendingChallengeState) {
+	a.access.Lock()
+	defer a.access.Unlock()
+	if a.closed {
 		return
 	}
 	if state.challenge.PreviousError == "" {
-		state.challenge.PreviousError = c.authentication.previousAuthenticationError
+		state.challenge.PreviousError = a.previousAuthenticationError
 	}
-	c.authentication.previousAuthenticationError = ""
-	c.authentication.pendingChallenge = state
-	c.signalChallengeUpdatedLocked()
-	c.authentication.access.Unlock()
+	a.previousAuthenticationError = ""
+	a.pendingChallenge = state
+	a.signalChallengeUpdatedLocked()
 }
 
-func (c *Client) clearChallengeOwnedBy(owner any) {
-	c.authentication.access.Lock()
-	if c.authentication.pendingChallenge != nil && c.authentication.pendingChallenge.owner == owner {
-		c.authentication.pendingChallenge = nil
-		c.signalChallengeUpdatedLocked()
+func (a *clientAuthenticationSession) clearChallengeOwnedBy(owner any) {
+	a.access.Lock()
+	defer a.access.Unlock()
+	if a.pendingChallenge != nil && a.pendingChallenge.owner == owner {
+		a.pendingChallenge = nil
+		a.signalChallengeUpdatedLocked()
 	}
-	c.authentication.access.Unlock()
 }
 
-func (c *Client) updateChallengeDeadline(owner any, deadline time.Time) {
-	c.authentication.access.Lock()
-	if c.authentication.pendingChallenge != nil && c.authentication.pendingChallenge.owner == owner && !c.authentication.pendingChallenge.challenge.Deadline.Equal(deadline) {
-		c.authentication.pendingChallenge.challenge.Deadline = deadline
-		c.signalChallengeUpdatedLocked()
+func (a *clientAuthenticationSession) updateChallengeDeadline(owner any, deadline time.Time) {
+	a.access.Lock()
+	defer a.access.Unlock()
+	pending := a.pendingChallenge
+	if pending != nil && pending.owner == owner && !pending.challenge.Deadline.Equal(deadline) {
+		pending.challenge.Deadline = deadline
+		a.signalChallengeUpdatedLocked()
 	}
-	c.authentication.access.Unlock()
 }
 
-func (c *Client) noteChallengeResponseSubmitted() {
-	c.authentication.access.Lock()
-	c.authentication.sentInteractiveCredentials = true
-	c.authentication.access.Unlock()
+func (a *clientAuthenticationSession) noteChallengeResponseSubmitted() {
+	a.access.Lock()
+	a.sentInteractiveCredentials = true
+	a.access.Unlock()
 }
 
-func (c *Client) notePreviousAuthFailure(reason string) {
-	c.authentication.access.Lock()
-	c.authentication.previousAuthenticationError = reason
-	c.authentication.access.Unlock()
+func (a *clientAuthenticationSession) signalChallengeUpdatedLocked() {
+	close(a.updated)
+	a.updated = make(chan struct{})
 }
 
-func (c *Client) clearPreviousAuthFailure() {
-	c.authentication.access.Lock()
-	c.authentication.previousAuthenticationError = ""
-	c.authentication.access.Unlock()
+func (a *clientAuthenticationSession) close() {
+	a.access.Lock()
+	a.pendingChallenge = nil
+	a.closed = true
+	close(a.updated)
+	a.access.Unlock()
 }
 
-func (c *Client) signalChallengeUpdatedLocked() {
-	if c.authentication.closed {
-		select {
-		case <-c.authentication.updated:
-		default:
-			close(c.authentication.updated)
-		}
-		return
-	}
-	close(c.authentication.updated)
-	c.authentication.updated = make(chan struct{})
-}
-
-func (c *Client) awaitChallengeResponse(ctx context.Context, challenge Challenge) (ChallengeResponse, error) {
-	responseChannel := make(chan challengeResponseCompletion)
-	cancelChannel := make(chan struct{})
+func (a *clientAuthenticationSession) awaitChallengeResponse(ctx context.Context, challenge Challenge) (ChallengeResponse, error) {
+	responses := make(chan ChallengeResponse)
 	challenge.ID = newChallengeID()
-	c.publishChallenge(&pendingChallengeState{
+	a.publishChallenge(&pendingChallengeState{
 		challenge: challenge,
-		owner:     c,
+		owner:     a,
 		complete: func(response ChallengeResponse) error {
-			completion := challengeResponseCompletion{
-				response:     response,
-				acknowledged: make(chan struct{}),
-			}
 			select {
-			case responseChannel <- completion:
-				<-completion.acknowledged
+			case responses <- response:
 				return nil
 			case <-ctx.Done():
 				return ErrChallengeCanceled
 			}
 		},
 		cancel: func() {
-			close(cancelChannel)
+			close(responses)
 		},
 	})
 	select {
 	case <-ctx.Done():
-		c.clearChallengeOwnedBy(c)
+		a.clearChallengeOwnedBy(a)
 		return ChallengeResponse{}, ctx.Err()
-	case <-cancelChannel:
-		return ChallengeResponse{}, ErrChallengeCanceled
-	case completion := <-responseChannel:
-		close(completion.acknowledged)
-		return completion.response, nil
+	case response, completed := <-responses:
+		if !completed {
+			return ChallengeResponse{}, ErrChallengeCanceled
+		}
+		return response, nil
 	}
 }
 

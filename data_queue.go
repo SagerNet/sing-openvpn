@@ -171,7 +171,3 @@ func (l *droppedPacketLog) LogMessage(message ...any) {
 		l.logger.DebugContext(l.ctx, logArguments...)
 	}
 }
-
-func (l *droppedPacketLog) Reset() {
-	l.dropped.Store(0)
-}

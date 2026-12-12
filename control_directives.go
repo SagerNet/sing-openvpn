@@ -68,30 +68,14 @@ func (c *tlsClient) dispatchControlDirective(controlRecord []byte) error {
 		c.handleServerPushedInfo(controlRecord, time.Time{})
 		return nil
 	case tlsControlDirectivePushReply:
-		decodedPushedOptions, _, decoded := decodePushReplyPayloadWithFilters(controlRecord, c.remoteTransportAddress(), c.parent.options.Pull.Filters)
+		decodedPushedOptions, _, decoded := decodePushReplyPayloadWithFilters(controlRecord, c.remoteTransportAddress(), c.options.Pull.Filters)
 		if !decoded {
 			return nil
 		}
-		return c.applyDecodedPushedOptions(decodedPushedOptions)
+		return c.applyDecodedPushedOptions(decodedPushedOptions, false)
 	default:
 		return nil
 	}
-}
-
-func (c *tlsClient) applyDecodedPushedOptions(options pushedOptions) error {
-	c.pushAccess.Lock()
-	defer c.pushAccess.Unlock()
-	applyResult := c.parent.applyPushedOptions(options)
-	if applyResult.pullFilterRejection != "" {
-		return ErrPullFilterRejected
-	}
-	if applyResult.compressionPushRejection != "" {
-		return ErrCompressionPushRejected
-	}
-	if options.PeerID != nil {
-		c.setPeerID(options.PeerID)
-	}
-	return nil
 }
 
 func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.Time) {
@@ -105,7 +89,7 @@ func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.T
 		return
 	}
 	challenge.ID = newChallengeID()
-	challenge.Username = c.parent.options.Authentication.Username
+	challenge.Username = c.options.Authentication.Username
 	challenge.Deadline = deadline
 	state := &pendingChallengeState{
 		challenge: challenge,
@@ -120,21 +104,21 @@ func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.T
 	}
 	if challenge.Kind == ChallengeSecret {
 		state.complete = func(response ChallengeResponse) error {
-			c.parent.noteChallengeResponseSubmitted()
+			c.authentication.noteChallengeResponseSubmitted()
 			// Upstream man_send_cc_message (manage.c) sends management cr-response answers as CR_RESPONSE,<base64>.
 			responsePayload := tlsControlStringPayload([]byte("CR_RESPONSE," + base64.StdEncoding.EncodeToString([]byte(response.Secret))))
-			return c.writeControlChannelPayload(responsePayload, time.Now().Add(c.handshakeWindow))
+			return c.control.writePayload(responsePayload, time.Now().Add(c.options.Timing.HandWindow))
 		}
 	}
-	c.parent.publishChallenge(state)
+	c.authentication.publishChallenge(state)
 }
 
 func (c *tlsClient) authFailedError(controlRecord []byte) error {
 	info := parseAuthFailedPayload(controlRecord)
-	if (!info.failed || !info.temporary) && c.parent.clearAuthToken() {
+	if (!info.failed || !info.temporary) && c.clearAuthToken() {
 		return &AuthTokenAuthenticationFailedError{Reason: info.reason}
 	}
-	return newAuthFailedErrorFromPayload(controlRecord, c.parent.options.Authentication.AuthRetry)
+	return newAuthFailedErrorFromPayload(controlRecord, c.options.Authentication.AuthRetry)
 }
 
 // Upstream send_control_channel_string (sig.c) writes "EXIT".

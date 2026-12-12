@@ -2,11 +2,15 @@ package openvpn
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 const (
@@ -31,6 +35,16 @@ func authPendingDeadline(options ClientOptions, controlRecord []byte) time.Time 
 	return time.Now().Add(extension)
 }
 
+type clientAuthenticationSession struct {
+	access                      sync.Mutex
+	updated                     chan struct{}
+	pendingChallenge            *pendingChallengeState
+	staged                      stagedCredentials
+	sentInteractiveCredentials  bool
+	previousAuthenticationError string
+	closed                      bool
+}
+
 // Upstream auth_user_pass_setup (ssl.c) fills auth_user_pass once, before the
 // connection attempt and only while it is undefined, and get_user_pass_cr
 // (misc.c) packs the static or dynamic challenge answer into its password field
@@ -43,66 +57,142 @@ type stagedCredentials struct {
 	password    string
 }
 
-func (c *Client) sessionCredentials(useActiveAuthToken bool) (string, string) {
-	staged := c.loadStagedCredentials()
+func (c *tlsClient) sessionCredentials(useActiveAuthToken bool) (string, string) {
+	staged := c.authentication.loadStagedCredentials()
 	if useActiveAuthToken {
-		tokenUsername, tokenPassword, tokenDefined := c.activeAuthTokenCredentials(staged.username)
-		if tokenDefined {
-			return c.noteSentCredentials(tokenUsername, tokenPassword, false)
+		username, password, defined := resolveAuthTokenCredentials(c.options.Authentication, c.tunnel.snapshot(), staged.username)
+		if defined {
+			return c.authentication.noteSentCredentials(username, password, false)
 		}
 	}
-	return c.noteSentCredentials(staged.username, staged.password, staged.interactive)
+	return c.authentication.noteSentCredentials(staged.username, staged.password, staged.interactive)
 }
 
-func (c *Client) noteSentCredentials(username string, password string, usedInteractive bool) (string, string) {
-	c.authentication.access.Lock()
-	c.authentication.sentInteractiveCredentials = usedInteractive
-	c.authentication.access.Unlock()
+func (a *clientAuthenticationSession) noteSentCredentials(username string, password string, interactive bool) (string, string) {
+	a.access.Lock()
+	a.sentInteractiveCredentials = interactive
+	a.access.Unlock()
 	return username, password
 }
 
-func (c *Client) lastSentCredentialsInteractive() bool {
-	c.authentication.access.Lock()
-	defer c.authentication.access.Unlock()
-	return c.authentication.sentInteractiveCredentials
+func (a *clientAuthenticationSession) loadStagedCredentials() stagedCredentials {
+	a.access.Lock()
+	defer a.access.Unlock()
+	return a.staged
 }
 
-func (c *Client) loadStagedCredentials() stagedCredentials {
-	c.authentication.access.Lock()
-	defer c.authentication.access.Unlock()
-	return c.authentication.staged
-}
-
-func (c *Client) stageCredentials(username string, password string, interactive bool) {
-	c.authentication.access.Lock()
-	c.authentication.staged = stagedCredentials{
+func (a *clientAuthenticationSession) stageCredentials(username string, password string, interactive bool) {
+	a.access.Lock()
+	a.staged = stagedCredentials{
 		defined:     true,
 		interactive: interactive,
 		username:    username,
 		password:    password,
 	}
-	c.authentication.access.Unlock()
+	a.access.Unlock()
 }
 
-// Upstream ssl_purge_auth (ssl.c) drops auth_user_pass so that the next
-// auth_user_pass_setup queries the credentials again.
-func (c *Client) purgeStagedCredentials() {
-	c.authentication.access.Lock()
-	c.authentication.staged = stagedCredentials{}
-	c.authentication.access.Unlock()
-}
-
-func (c *Client) activeAuthTokenCredentials(fallbackUsername string) (string, string, bool) {
-	c.tunnel.access.RLock()
-	tokenConfiguration := TunnelConfiguration{
-		AuthToken:     c.tunnel.authToken,
-		AuthTokenUser: c.tunnel.authTokenUser,
+// Upstream auth_user_pass_setup (ssl.c) runs before every connection attempt but
+// queries the credentials only while neither auth_user_pass nor auth_token is
+// defined, so an answered challenge is asked for exactly once.
+func (a *clientAuthenticationSession) acquireSessionCredentials(ctx context.Context, options ClientAuthenticationOptions, previous TunnelConfiguration) error {
+	if a.loadStagedCredentials().defined {
+		return nil
 	}
-	c.tunnel.access.RUnlock()
-	return resolveAuthTokenCredentials(c.options, tokenConfiguration, fallbackUsername)
+	_, _, tokenDefined := resolveAuthTokenCredentials(options, previous, "")
+	if tokenDefined {
+		return nil
+	}
+	username, password := options.Username, options.Password
+	if options.StaticChallenge == "" {
+		a.stageCredentials(username, password, false)
+		return nil
+	}
+	challenge := Challenge{
+		Username: username,
+		Echo:     options.StaticChallengeEcho,
+	}
+	if username == "" && password == "" {
+		challenge.Kind = ChallengeCredentials
+		challenge.SecretMessage = options.StaticChallenge
+	} else {
+		challenge.Kind = ChallengeSecret
+		challenge.Message = options.StaticChallenge
+	}
+	response, err := a.awaitChallengeResponse(ctx, challenge)
+	if err != nil {
+		return err
+	}
+	if challenge.Kind == ChallengeCredentials {
+		username, password = response.Username, response.Password
+	}
+	// Upstream get_user_pass_cr (misc.c) packs static challenge answers as
+	// SCRV1:<base64 password>:<base64 answer>.
+	encodedPassword := base64.StdEncoding.EncodeToString([]byte(password))
+	encodedResponse := base64.StdEncoding.EncodeToString([]byte(response.Secret))
+	a.stageCredentials(username, "SCRV1:"+encodedPassword+":"+encodedResponse, true)
+	return nil
 }
 
-func resolveAuthTokenCredentials(options ClientOptions, configuration TunnelConfiguration, stagedUsername string) (string, string, bool) {
+func (a *clientAuthenticationSession) interceptAuthChallenge(ctx context.Context, sessionErr error) (bool, error) {
+	challengeErr, isChallenge := E.Cast[*AuthChallengeError](sessionErr)
+	reason := ErrAuthenticationFailed.Error()
+	if !isChallenge {
+		if !E.IsMulti(sessionErr, ErrAuthenticationFailed) {
+			return false, nil
+		}
+		_, temporary := E.Cast[*AuthFailedTemporaryError](sessionErr)
+		_, tokenFailure := E.Cast[*AuthTokenAuthenticationFailedError](sessionErr)
+		if temporary || tokenFailure {
+			return false, nil
+		}
+		terminal, ok := E.Cast[*AuthFailedTerminalError](sessionErr)
+		if ok && terminal.Reason != "" {
+			reason = terminal.Reason
+		}
+	}
+	// Upstream receive_auth_failed (push.c) purges auth_user_pass before storing
+	// a challenge, so auth_user_pass_setup cannot reuse rejected credentials.
+	a.access.Lock()
+	if !isChallenge && !a.sentInteractiveCredentials {
+		a.access.Unlock()
+		return false, nil
+	}
+	rejectedUsername := a.staged.username
+	a.staged = stagedCredentials{}
+	if a.sentInteractiveCredentials {
+		a.previousAuthenticationError = reason
+	}
+	a.access.Unlock()
+	if !isChallenge {
+		return true, nil
+	}
+	challenge := challengeErr.Challenge
+	response, err := a.awaitChallengeResponse(ctx, Challenge{
+		Kind:     ChallengeSecret,
+		Username: challenge.Username,
+		Message:  challenge.ChallengeText,
+		Echo:     challenge.Echo,
+	})
+	if err != nil {
+		return false, err
+	}
+	username := challenge.Username
+	if username == "" {
+		username = rejectedUsername
+	}
+	// Upstream get_user_pass_cr (misc.c) packs dynamic challenge answers as CRV1::<state_id>::<response>.
+	a.stageCredentials(username, "CRV1::"+challenge.StateID+"::"+response.Secret, true)
+	return true, nil
+}
+
+func (a *clientAuthenticationSession) clearPreviousAuthFailure() {
+	a.access.Lock()
+	a.previousAuthenticationError = ""
+	a.access.Unlock()
+}
+
+func resolveAuthTokenCredentials(options ClientAuthenticationOptions, configuration TunnelConfiguration, stagedUsername string) (string, string, bool) {
 	if configuration.AuthToken == "" {
 		return "", "", false
 	}
@@ -113,7 +203,7 @@ func resolveAuthTokenCredentials(options ClientOptions, configuration TunnelConf
 		}
 		return username, configuration.AuthToken, true
 	}
-	username := options.Authentication.Username
+	username := options.Username
 	if username == "" {
 		username = stagedUsername
 	}

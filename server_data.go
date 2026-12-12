@@ -182,30 +182,6 @@ func (s *Server) WriteDataPacketBuffersByDestination(packetBuffers []*buf.Buffer
 	return routeMisses, invalidErr
 }
 
-func (s *Server) pushIncomingDataPackets(packets []ServerDataPacket) {
-	if len(packets) == 0 {
-		return
-	}
-	packetBuffers := make([]ServerDataBuffer, 0, len(packets))
-	for _, packet := range packets {
-		if packet.PeerAddress == "" || len(packet.Payload) == 0 {
-			continue
-		}
-		packetBuffers = append(packetBuffers, ServerDataBuffer{
-			PeerAddress: packet.PeerAddress,
-			Buffer:      newDataPacketBuffer(s.options.IncomingPacketHeadroom(), packet.Payload),
-		})
-	}
-	dropped := s.incomingDataPackets.PushBatch(packetBuffers, func(packetBuffer ServerDataBuffer) {
-		if packetBuffer.Buffer != nil {
-			packetBuffer.Buffer.Release()
-		}
-	})
-	if dropped > 0 {
-		s.droppedIncomingDataPackets.Add(dropped)
-	}
-}
-
 func (s *Server) pushIncomingDataBuffers(packetBuffers []ServerDataBuffer) {
 	if len(packetBuffers) == 0 {
 		return
@@ -329,31 +305,6 @@ func (s *tlsServerSession) acceptIncomingSources(payloads [][]byte) []bool {
 		}
 	}
 	return accepted
-}
-
-func (s *tlsServerSession) deliverIncomingPayloads(payloads [][]byte, codec dataCodec, packetHeaderSize int) {
-	parent := s.server.parent
-	dataChannelOptions := parent.options.DataChannel
-	clamp := calculateMSSClamp(
-		dataChannelOptions.MSSFix,
-		dataChannelOptions.MSSFixMode,
-		nil,
-		codec,
-		packetHeaderSize,
-		openVPNOuterTransportOverhead(parent.protocol, s.packetConnection.RemoteAddr()),
-	)
-	packets := make([]ServerDataPacket, 0, len(payloads))
-	accepted := s.acceptIncomingSources(payloads)
-	for i, payload := range payloads {
-		if !accepted[i] {
-			continue
-		}
-		packets = append(packets, ServerDataPacket{
-			PeerAddress: s.peerAddress,
-			Payload:     clamp.Apply(payload),
-		})
-	}
-	parent.pushIncomingDataPackets(packets)
 }
 
 func (s *tlsServerSession) deliverIncomingBuffers(payloadBuffers []*buf.Buffer, codec dataCodec, packetHeaderSize int) {

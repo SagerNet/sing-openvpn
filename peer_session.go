@@ -2,7 +2,6 @@ package openvpn
 
 import (
 	"crypto/tls"
-	"net"
 	"sync"
 	"time"
 
@@ -10,85 +9,36 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-type tlsRoleCallbacks struct {
-	deriveKeyMaterial     func(session *tlsPeerSession) ([]byte, error)
-	appendWrappedKey      func(session *tlsPeerSession, rawPacket []byte, opcode proto.Opcode) []byte
-	onTerminate           func(session *tlsPeerSession)
-	renegotiate           func(session *tlsPeerSession, channel *tlsControlChannel, mustNegotiate time.Time) (dataCodec, error)
-	onRenegotiated        func(session *tlsPeerSession, keyID uint8)
-	onRenegotiationFailed func(session *tlsPeerSession, err error)
-}
-
-type (
-	dataWriteObserver       func(keyID uint8, packetID uint32, aeadBlockBytes int, accountedBytes int)
-	dataReadCounterObserver func(keyID uint8, accountedBytes int)
-	dataReadUsageObserver   func(keyID uint8, packetID uint32, aeadBlockBytes int)
-)
-
-func checkTLSKeySourcesComplete(session *tlsPeerSession) error {
-	if len(session.clientKeySource.PreMaster) != 48 ||
-		len(session.clientKeySource.Random1) != 32 || len(session.clientKeySource.Random2) != 32 ||
-		len(session.serverKeySource.Random1) != 32 || len(session.serverKeySource.Random2) != 32 {
-		return E.New("incomplete key source material for PRF derivation")
-	}
-	return nil
-}
-
 type tlsPeerSession struct {
-	roleCallbacks tlsRoleCallbacks
-	hooks         tlsPeerHooks
+	tlsDataChannel
+	control tlsPrimaryControlStream
+	rekey   tlsRenegotiator
 
-	packetConnection        proto.PacketConnection
-	sessionManager          *proto.SessionManager
-	controlChannel          *tlsControlChannel
-	tlsConnection           *tls.Conn
-	protection              tlsControlProtection
-	dataTransportHeaderSize int
-	authDeferredWindow      time.Duration
-	// Upstream key_state_init (ssl.c) stamps every key_state with
-	// must_negotiate = now + session->opt->handshake_window, and tls_process
-	// fails the key_state once now passes it before S_ACTIVE.
-	handshakeWindow time.Duration
+	sessionManager *proto.SessionManager
+	protection     tlsControlProtection
+
 	lifecycleAccess sync.Mutex
 	closed          bool
-	messages        *dataChannelMessageSender
-	controlStream   tlsPrimaryControlStream
+	closeOnce       sync.Once
+	closeErr        error
+}
 
-	// Upstream tls_pre_decrypt keeps recent key_states addressable by key_id.
-	dataKeyAccess   sync.Mutex
-	dataWriteAccess sync.Mutex
-	sendKey         tlsSendKey
-	lameDuckSendKey tlsSendKey
-	receiveCodecs   []tlsReceiveCodec
-
-	softResetAccess          sync.Mutex
-	renegotiations           map[uint8]*tlsRenegotiationState
-	renegotiationsClosed     bool
-	renegotiationSequence    uint64
-	promotedKeyStateSequence uint64
-
-	closeOnce sync.Once
-	closeErr  error
-
-	clientKeySource tlsKeyMethodKeySource
-	serverKeySource tlsKeyMethodKeySource
-
-	peerInfo           string
-	localOptionsString string
-	wrappedClientKey   []byte
-
-	peerID     *uint32
-	dataAccess sync.Mutex
-
-	dataWriteObserver       dataWriteObserver
-	dataReadCounterObserver dataReadCounterObserver
-	dataReadUsageObserver   dataReadUsageObserver
-	readActivityObserver    func()
-	readBytesObserver       func(payloadBytes int)
-	writeActivityObserver   func()
-	writeBytesObserver      func(payloadBytes int)
-
-	authenticatedDataPacketObserver func() bool
+func newTLSPeerSession(protocol string, handshakeWindow, renegotiationInterval time.Duration, server bool) *tlsPeerSession {
+	peer := &tlsPeerSession{}
+	peer.dataTransportHeaderSize = dataTransportHeaderSize(protocol)
+	peer.rekey = tlsRenegotiator{
+		keys:               &peer.keys,
+		stream:             &peer.control,
+		states:             make(map[uint8]*tlsRenegotiationState),
+		handshakeWindow:    handshakeWindow,
+		authDeferredWindow: authDeferredExpireWindow(handshakeWindow, renegotiationInterval),
+		schedule: tlsRekeySchedule{
+			interval: renegotiationInterval,
+			server:   server,
+			trigger:  peer.rekey.triggerSoftReset,
+		},
+	}
+	return peer
 }
 
 // Upstream BUF_SIZE (ssl.c) bounds plaintext control payloads.
@@ -105,42 +55,22 @@ func readTLSControlRecord(connection *tls.Conn, deadline time.Time) ([]byte, err
 	return append([]byte{}, buffer[:readCount]...), nil
 }
 
-func (s *tlsPeerSession) dataChannelMessages() *dataChannelMessageSender {
-	s.lifecycleAccess.Lock()
-	defer s.lifecycleAccess.Unlock()
-	if s.closed {
-		return nil
-	}
-	if s.messages == nil {
-		s.messages = startDataChannelMessageSender(s.WriteDataPacket)
-	}
-	return s.messages
-}
-
-func (s *tlsPeerSession) Close() error {
+func (s *tlsPeerSession) close(notify func()) error {
 	s.closeOnce.Do(func() {
 		s.markClosing()
 		s.lifecycleAccess.Lock()
 		packetConnection := s.packetConnection
-		tlsConnection := s.tlsConnection
-		controlChannel := s.controlChannel
-		messages := s.messages
+		controlChannel := s.rekey.root
 		s.lifecycleAccess.Unlock()
-		if messages != nil {
-			messages.shutdown()
-		}
-		if s.roleCallbacks.onTerminate != nil {
-			s.roleCallbacks.onTerminate(s)
+		if notify != nil {
+			notify()
 		}
 		if packetConnection != nil {
 			s.closeErr = E.Errors(s.closeErr, packetConnection.Close())
 		}
-		s.failAllRenegotiations(net.ErrClosed)
-		if tlsConnection != nil {
-			s.closeErr = E.Errors(s.closeErr, tlsConnection.Close())
-		}
+		s.rekey.close()
 		if controlChannel != nil {
-			s.closeErr = E.Errors(s.closeErr, controlChannel.Close())
+			s.closeErr = E.Errors(s.closeErr, controlChannel.connection().Close(), controlChannel.Close())
 		}
 	})
 	return s.closeErr
@@ -150,34 +80,44 @@ func (s *tlsPeerSession) markClosing() {
 	s.lifecycleAccess.Lock()
 	s.closed = true
 	s.lifecycleAccess.Unlock()
-	s.softResetAccess.Lock()
-	s.renegotiationsClosed = true
-	s.softResetAccess.Unlock()
+	s.stopMessages()
+	s.rekey.stop()
 }
 
 func (s *tlsPeerSession) installInitialControlChannel(channel *tlsControlChannel, tlsConnection *tls.Conn) bool {
-	if channel == nil || tlsConnection == nil {
-		return false
-	}
 	s.lifecycleAccess.Lock()
 	defer s.lifecycleAccess.Unlock()
 	if s.closed {
 		return false
 	}
-	s.controlChannel = channel
-	s.tlsConnection = tlsConnection
+	s.rekey.root = channel
 	channel.setTLSConnection(tlsConnection)
-	s.controlStream.install(channel, 0)
+	s.control.install(channel, 0)
 	channel.loopWaitGroup.Add(2)
-	go channel.runReader()
+	go channel.runReader(s.handleIncomingDataPackets)
 	go channel.runSender()
 	return true
 }
 
-func (s *tlsPeerSession) installPacketConnection(packetConnection proto.PacketConnection) bool {
-	if packetConnection == nil {
-		return false
+func (s *tlsPeerSession) observeData(readActivity, writeActivity func(), transferred func(int)) {
+	s.observers = tlsDataObservers{
+		write:         s.rekey.schedule.consumeOutboundRenegotiationBudget,
+		readCounter:   s.rekey.schedule.consumeInboundRenegotiationCounter,
+		readUsage:     s.rekey.schedule.consumeInboundRenegotiationUsage,
+		readActivity:  readActivity,
+		writeActivity: writeActivity,
+		transferred:   transferred,
 	}
+}
+
+func (s *tlsPeerSession) installInitialDataCodec(codec dataCodec, cipherName string, renegotiationBytes, renegotiationPackets uint64) {
+	keyID := s.sessionManager.CurrentKeyID()
+	s.rekey.schedule.budget = newDataRenegotiationBudget(cipherName, renegotiationBytes, renegotiationPackets, keyID)
+	s.rekey.schedule.activate(keyID)
+	s.keys.activate(tlsSendKey{keyID: keyID, codec: codec, sessionManager: s.sessionManager}, 0)
+}
+
+func (s *tlsPeerSession) installPacketConnection(packetConnection proto.PacketConnection) bool {
 	s.lifecycleAccess.Lock()
 	defer s.lifecycleAccess.Unlock()
 	if s.closed {
@@ -187,14 +127,12 @@ func (s *tlsPeerSession) installPacketConnection(packetConnection proto.PacketCo
 	return true
 }
 
-func (s *tlsPeerSession) writeHandshakePacket(packet *proto.Packet) error {
+func (s *tlsPeerSession) writeHandshakePacket(packet *proto.Packet, wrappedClientKey []byte) error {
 	rawPacket, err := packet.Bytes()
 	if err != nil {
 		return err
 	}
 	rawPacket = s.protection.encodeOutgoingControlPacket(rawPacket)
-	if s.roleCallbacks.appendWrappedKey != nil {
-		rawPacket = s.roleCallbacks.appendWrappedKey(s, rawPacket, packet.Opcode)
-	}
+	rawPacket = appendTLSCryptV2WrappedClientKey(rawPacket, wrappedClientKey, packet.Opcode)
 	return s.packetConnection.WritePacket(rawPacket)
 }
