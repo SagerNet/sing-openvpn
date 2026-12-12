@@ -1,9 +1,6 @@
 package openvpn
 
-import (
-	"strings"
-	"time"
-)
+import "time"
 
 // Upstream reliable_schedule_packet (reliable.c) caps TLS retransmission
 // backoff; options_postprocess_mutate (options.c) defaults hand-window.
@@ -45,19 +42,6 @@ func effectiveClientPingTimeout(configuration TunnelConfiguration) (time.Duratio
 		return configuration.PingRestart, clientPingTimeoutRestart
 	}
 	return 0, clientPingTimeoutNone
-}
-
-func (c *tlsClient) prePullPingRestart() time.Duration {
-	if c.parent.options.Timing.PingRestartDisabled {
-		return 0
-	}
-	if c.parent.options.Timing.PingRestart > 0 {
-		return c.parent.options.Timing.PingRestart
-	}
-	if c.parent.options.Pull.Enabled && strings.HasPrefix(c.remote.remote.Protocol, "udp") {
-		return prePullInitialPingRestart
-	}
-	return 0
 }
 
 // Upstream check_ping_restart/check_ping_exit (forward.c).

@@ -14,12 +14,14 @@ import (
 
 type tlsClient struct {
 	*tlsPeerSession
-	parent *Client
-	remote clientRemote
+	options        ClientOptions
+	authentication *clientAuthenticationSession
+	tunnel         *clientTunnel
+	remote         clientRemote
 
 	keepalive *tlsClientKeepalive
 
-	remoteCipherName   string
+	wrappedClientKey   []byte
 	useActiveAuthToken bool
 
 	// Upstream key_state_soft_reset keeps session->opt->key_type across renegotiations.
@@ -37,15 +39,20 @@ type tlsClient struct {
 	access             sync.Mutex
 	ready              bool
 	challengeCancelErr error
-	pushAccess         sync.Mutex
 }
 
-func newTLSClient(parent *Client, useActiveAuthToken bool, remote clientRemote) (*tlsClient, error) {
+func newTLSClient(
+	options ClientOptions,
+	authentication *clientAuthenticationSession,
+	useActiveAuthToken bool,
+	remote clientRemote,
+	tunnel *clientTunnel,
+) (*tlsClient, error) {
 	sessionManager, err := proto.NewSessionManager()
 	if err != nil {
 		return nil, err
 	}
-	protection, wrappedClientKey, err := newTLSClientProtection(parent.options)
+	protection, wrappedClientKey, err := newTLSClientProtection(options)
 	if err != nil {
 		if !E.IsMulti(err, errClientSessionConfiguration) {
 			err = E.Errors(errClientSessionConfiguration, err)
@@ -53,83 +60,38 @@ func newTLSClient(parent *Client, useActiveAuthToken bool, remote clientRemote) 
 		return nil, err
 	}
 	client := &tlsClient{
-		tlsPeerSession: &tlsPeerSession{
-			sessionManager:          sessionManager,
-			protection:              protection,
-			wrappedClientKey:        wrappedClientKey,
-			dataTransportHeaderSize: dataTransportHeaderSize(remote.remote.Protocol),
-			authDeferredWindow:      authDeferredExpireWindow(parent.options.Timing.HandWindow, parent.options.Timing.RenegotiationInterval),
-			handshakeWindow:         parent.options.Timing.HandWindow,
-		},
-		parent:             parent,
+		tlsPeerSession:     newTLSPeerSession(remote.remote.Protocol, options.Timing.HandWindow, options.Timing.RenegotiationInterval, false),
+		wrappedClientKey:   wrappedClientKey,
+		options:            options,
+		authentication:     authentication,
+		tunnel:             tunnel,
 		remote:             remote,
 		useActiveAuthToken: useActiveAuthToken,
 		done:               make(chan error, 1),
 	}
-	client.roleCallbacks = tlsRoleCallbacks{
-		appendWrappedKey: func(session *tlsPeerSession, rawPacket []byte, opcode proto.Opcode) []byte {
-			return appendTLSCryptV2WrappedClientKey(rawPacket, session.wrappedClientKey, opcode)
-		},
-		onTerminate: func(_ *tlsPeerSession) {
-			client.sendExplicitExitNotifyIfRequested()
-			client.cancelSessionContext()
-		},
-		// Upstream generate_key_expansion orders the client session ID before the server session ID.
-		deriveKeyMaterial: func(session *tlsPeerSession) ([]byte, error) {
-			if tunnelUsesKeyMaterialExport(parent.TunnelConfiguration()) || client.p2pUsesKeyMaterialExport() {
-				connectionState := session.tlsConnection.ConnectionState()
-				return connectionState.ExportKeyingMaterial("EXPORTER-OpenVPN-datakeys", nil, tlsPRFKeyMaterialLength)
-			}
-			keySourceErr := checkTLSKeySourcesComplete(session)
-			if keySourceErr != nil {
-				return nil, keySourceErr
-			}
-			remoteSessionID, hasRemoteSessionID := session.sessionManager.RemoteSessionID()
-			if !hasRemoteSessionID {
-				return nil, E.New("missing remote session id for PRF derivation")
-			}
-			return deriveTLSKeyMaterialPRF(
-				session.clientKeySource.PreMaster,
-				session.clientKeySource.Random1,
-				session.serverKeySource.Random1,
-				session.clientKeySource.Random2,
-				session.serverKeySource.Random2,
-				session.sessionManager.LocalSessionID(),
-				remoteSessionID,
-			), nil
-		},
-		renegotiate: func(_ *tlsPeerSession, channel *tlsControlChannel, mustNegotiate time.Time) (dataCodec, error) {
-			return client.runRenegotiation(channel, mustNegotiate)
-		},
-		onRenegotiated: func(_ *tlsPeerSession, keyID uint8) {
-			if client.keepalive != nil {
-				client.keepalive.noteRenegotiated(keyID)
-			}
-		},
-		// Upstream tls_multi_process gives up a tls_session once its key_state
-		// fails, and tls_pre_decrypt drops later control packets on that session
-		// id as stale; an upstream client negotiates a new tls_session instead.
-		onRenegotiationFailed: func(_ *tlsPeerSession, err error) {
-			client.finish(E.Cause(err, "renegotiate"))
-		},
+	client.sessionManager = sessionManager
+	client.protection = protection
+	client.rekey.negotiate = client.runRenegotiation
+	// Upstream tls_multi_process gives up a tls_session once its key_state
+	// fails, and tls_pre_decrypt drops later control packets on that session
+	// id as stale; an upstream client negotiates a new tls_session instead.
+	client.rekey.onFailure = func(err error) {
+		client.finish(E.Cause(err, "renegotiate"))
 	}
 	client.hooks = tlsPeerHooks{
 		outgoingDataPayloads: func(payloads [][]byte, codec dataCodec, packetHeaderSize int) [][][]byte {
-			return client.parent.outgoingDataPayloadBatches(payloads, codec, packetHeaderSize, client.mssFixOuterTransportOverhead())
+			return client.tunnel.data.outgoingDataPayloadBatches(payloads, codec, packetHeaderSize, client.mssFixOuterTransportOverhead())
 		},
 		outgoingDataBuffers: func(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int) [][]*buf.Buffer {
-			return client.parent.outgoingDataBufferBatches(payloads, codec, packetHeaderSize, client.mssFixOuterTransportOverhead())
+			return client.tunnel.data.outgoingDataBufferBatches(payloads, codec, packetHeaderSize, client.mssFixOuterTransportOverhead())
 		},
-		decodeIncomingFraming: client.parent.decodeIncomingDataFramingBuffer,
-		deliverIncomingPayloads: func(payloads [][]byte, codec dataCodec, packetHeaderSize int) {
-			client.parent.handleIncomingDataPayloads(payloads, codec, packetHeaderSize, client.mssFixOuterTransportOverhead())
-		},
+		decodeIncomingFraming: client.tunnel.data.decodeIncomingDataFramingBuffer,
 		deliverIncomingBuffers: func(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int) {
-			client.parent.handleIncomingDataBuffers(payloads, codec, packetHeaderSize, client.mssFixOuterTransportOverhead())
+			client.tunnel.data.handleIncomingDataBuffers(payloads, codec, packetHeaderSize, client.mssFixOuterTransportOverhead())
 		},
-		incomingPacketHeadroom:   client.parent.options.IncomingPacketHeadroom,
+		incomingPacketHeadroom:   options.IncomingPacketHeadroom,
 		sessionTerminated:        client.finish,
-		logDroppedIncomingPacket: client.parent.dataPlane.incomingPacketDropLog.Log,
+		logDroppedIncomingPacket: client.tunnel.data.incomingPacketDropLog.Log,
 	}
 	return client, nil
 }
@@ -189,7 +151,7 @@ func (c *tlsClient) Initialize(ctx context.Context) error {
 	c.sessionContext = sessionContext
 	c.cancelSession = cancelSession
 	c.access.Unlock()
-	tlsConfiguration, err := buildTLSClientConfiguration(c.parent.options)
+	tlsConfiguration, err := buildTLSClientConfiguration(c.options)
 	if err != nil {
 		cancelSession()
 		if !E.IsMulti(err, errClientSessionConfiguration) {
@@ -198,21 +160,8 @@ func (c *tlsClient) Initialize(ctx context.Context) error {
 		return err
 	}
 	c.tlsConfiguration = tlsConfiguration
-	var underlyingConnection net.Conn
-	if c.parent.options.Transport.DialContextWithAddressIndex != nil {
-		underlyingConnection, err = c.parent.options.Transport.DialContextWithAddressIndex(sessionContext, c.remote.transportNetwork, c.remote.address, c.remote.addressIndex)
-	} else if c.parent.options.Transport.DialContext != nil {
-		underlyingConnection, err = c.parent.options.Transport.DialContext(sessionContext, c.remote.transportNetwork, c.remote.address)
-	} else {
-		underlyingConnection, err = (&net.Dialer{}).DialContext(sessionContext, c.remote.transportNetwork, c.remote.address)
-	}
+	packetConnection, err := c.remote.dial(sessionContext, c.options.Transport)
 	if err != nil {
-		cancelSession()
-		return err
-	}
-	packetConnection, err := proto.NewPacketConnection(underlyingConnection, c.remote.remote.Protocol)
-	if err != nil {
-		_ = underlyingConnection.Close()
 		cancelSession()
 		return err
 	}
@@ -238,7 +187,7 @@ func (c *tlsClient) Start() error {
 	// exchange with the key_state's must_negotiate stamp, so the HARD_RESET
 	// round trip, the TLS negotiation and the key-method exchange share one
 	// hand-window deadline.
-	handshakeDeadline := time.Now().Add(c.handshakeWindow)
+	handshakeDeadline := time.Now().Add(c.options.Timing.HandWindow)
 	serverResetPacket, err := c.handshakeReset(handshakeDeadline)
 	if err != nil {
 		_ = c.Close()
@@ -252,7 +201,6 @@ func (c *tlsClient) Start() error {
 	// traffic keeps alive while the data channel is idle.
 	keepalive := &tlsClientKeepalive{
 		session: c,
-		parent:  c.parent,
 	}
 	keepalive.markActivity(true, true)
 	c.keepalive = keepalive
@@ -261,16 +209,15 @@ func (c *tlsClient) Start() error {
 		c.packetConnection,
 		c.sessionManager,
 		c.protection,
-		c.handleIncomingDataPackets,
-		c.tlsPeerSession.handleIncomingSoftReset,
+		&c.rekey,
+		&tlsControlActivity{},
 	)
 	if c.resendWrappedClientKey {
 		controlChannel.wrappedClientKey = append([]byte{}, c.wrappedClientKey...)
 	}
-	controlChannel.setActivityObservers(
-		func() { keepalive.markActivity(true, false) },
-		func() { keepalive.markActivity(false, true) },
-	)
+	readActivity := func() { keepalive.markActivity(true, false) }
+	writeActivity := func() { keepalive.markActivity(false, true) }
+	controlChannel.activity.setObservers(readActivity, writeActivity)
 	controlChannel.seedIncomingPacket(serverResetPacket)
 	tlsConnection := tls.Client(controlChannel, c.tlsConfiguration)
 	if !c.installInitialControlChannel(controlChannel, tlsConnection) {
@@ -296,71 +243,54 @@ func (c *tlsClient) Start() error {
 	}
 	_ = tlsConnection.SetDeadline(time.Time{})
 
-	err = c.exchangeKeyMethod(handshakeDeadline)
+	selectedAuth := c.options.DataChannel.Auth
+	if selectedAuth == "" {
+		selectedAuth = "SHA1"
+	}
+	c.localOptionsString = buildTLSOptionsStringWithMTU(
+		c.remote.remote.Protocol, true, c.options.TLS.Auth.IsSet(),
+		c.tunnel.data.dataPlane.compression, tlsPreferredCipher(c.options), selectedAuth, c.options.DataChannel.MTU,
+	)
+	exchange, err := c.exchangeKeyMethod(tlsConnection, handshakeDeadline, false)
 	if err != nil {
 		_ = c.Close()
 		return err
 	}
 
-	selectedCipher := ""
-	selectedAuth := ""
-	if c.parent.options.Pull.Enabled {
-		c.parent.setInitialTunnelEventDeferred(true)
-		selectedCipher, selectedAuth, err = c.pullConfigurationAndCipher()
-		c.parent.setInitialTunnelEventDeferred(false)
+	var selectedCipher string
+	if c.options.Pull.Enabled {
+		selectedCipher, selectedAuth, err = c.pullConfigurationAndCipher(extractRemoteCipherName(exchange.server.OptionsString))
 	} else {
-		selectedCipher, selectedAuth, err = c.configureP2PDataChannel()
+		selectedCipher, selectedAuth, err = c.configureP2PDataChannel(tlsConnection, exchange.server.PeerInfo)
 	}
 	if err != nil {
 		_ = c.Close()
 		return err
 	}
-	c.parent.clearChallengeOwnedBy(c)
-	selectedCipher, err = tlsValidateServerPushedCipher(c.parent.options, selectedCipher)
-	if err != nil {
-		_ = c.Close()
-		return err
-	}
-	keyMaterial, err := c.roleCallbacks.deriveKeyMaterial(c.tlsPeerSession)
-	if err != nil {
-		_ = c.Close()
-		return err
-	}
-	initialCodec, err := newTLSDataCodec(
-		keyMaterial,
-		false,
-		selectedCipher,
-		selectedAuth,
-		c.parent.options.DataChannel.ReplayWindow,
-		c.parent.options.DataChannel.ReplayWindowTime,
-	)
+	c.authentication.clearChallengeOwnedBy(c)
+	selectedCipher, err = tlsValidateServerPushedCipher(c.options, selectedCipher)
 	if err != nil {
 		_ = c.Close()
 		return err
 	}
 	c.remoteSelectedCipher = selectedCipher
 	c.remoteSelectedAuth = selectedAuth
-	keepalive.configureRenegotiation(selectedCipher, c.sessionManager.CurrentKeyID())
-	c.setDataObservers(
-		keepalive.consumeOutboundRenegotiationBudget,
-		keepalive.consumeInboundRenegotiationCounter,
-		keepalive.consumeInboundRenegotiationUsage,
-		func() { keepalive.markActivity(true, false) },
-		keepalive.registerInactivityBytes,
-		func() { keepalive.markActivity(false, true) },
-		keepalive.registerInactivityBytes,
-	)
+	initialCodec, err := c.deriveDataCodec(tlsConnection, exchange)
+	if err != nil {
+		_ = c.Close()
+		return err
+	}
+	c.observeData(readActivity, writeActivity, keepalive.registerInactivityBytes)
 	keepalive.noteSessionStart()
 	// Upstream do_up (init.c) re-runs do_init_timers once the pulled options are
 	// applied, so the tunnel start restamps the liveness clock.
 	keepalive.markActivity(true, true)
 	keepalive.resetInactivityTimer()
-	keepalive.refreshFromTunnelConfiguration()
-	c.installInitialDataCodec(initialCodec, c.sessionManager.CurrentKeyID())
+	c.installInitialDataCodec(initialCodec, selectedCipher, c.options.Timing.RenegotiationBytes, c.options.Timing.RenegotiationPackets)
 	c.setReady(true)
-	c.parent.emitTunnelConfigurationEvent(TunnelConfigurationEventInitial)
-	go c.controlMessageLoop()
-	go keepalive.runLoop()
+	c.tunnel.publish(TunnelConfigurationEventInitial)
+	c.tunnel.startLoop(c.controlMessageLoop)
+	c.tunnel.startLoop(keepalive.runLoop)
 	return nil
 }
 
@@ -381,20 +311,19 @@ func (c *tlsClient) Fail(err error) {
 
 func (c *tlsClient) Close() error {
 	c.finish(nil)
-	closeErr := c.tlsPeerSession.Close()
-	return closeErr
+	return c.tlsPeerSession.close(c.sendExplicitExitNotifyIfRequested)
 }
 
 func (c *tlsClient) setReady(ready bool) {
 	c.access.Lock()
 	c.ready = ready
 	c.access.Unlock()
-	c.parent.signalStateChanged()
+	c.tunnel.signalStateChanged()
 }
 
 func (c *tlsClient) finish(err error) {
 	c.setReady(false)
-	c.parent.clearChallengeOwnedBy(c)
+	c.authentication.clearChallengeOwnedBy(c)
 	c.doneOnce.Do(func() {
 		c.done <- err
 		close(c.done)
@@ -427,11 +356,11 @@ func (c *tlsClient) handshakeReset(handshakeDeadline time.Time) (*proto.Packet, 
 		KeyID:          c.sessionManager.CurrentKeyID(),
 		LocalSessionID: c.sessionManager.LocalSessionID(),
 	}
-	writeErr := c.writeHandshakePacket(resetPacket)
+	writeErr := c.writeHandshakePacket(resetPacket, c.wrappedClientKey)
 	if writeErr != nil {
 		return nil, writeErr
 	}
-	currentRetryTimeout := c.parent.options.Timing.TLSTimeout
+	currentRetryTimeout := c.options.Timing.TLSTimeout
 	nextRetryTime := time.Now().Add(currentRetryTimeout)
 	for time.Now().Before(handshakeDeadline) {
 		readDeadline := nextRetryTime
@@ -447,7 +376,7 @@ func (c *tlsClient) handshakeReset(handshakeDeadline time.Time) (*proto.Packet, 
 			if !time.Now().Before(handshakeDeadline) {
 				break
 			}
-			retransmitErr := c.writeHandshakePacket(resetPacket)
+			retransmitErr := c.writeHandshakePacket(resetPacket, c.wrappedClientKey)
 			if retransmitErr != nil {
 				return nil, retransmitErr
 			}
@@ -504,76 +433,67 @@ func (c *tlsClient) parseIncomingHandshakePacket(rawPacket []byte) (*proto.Packe
 	return proto.ParsePacket(packetBytes)
 }
 
-func (c *tlsClient) exchangeKeyMethod(mustNegotiate time.Time) error {
+type tlsClientKeyExchange struct {
+	clientKeySource tlsKeyMethodKeySource
+	server          tlsKeyMethodMessage
+}
+
+// Upstream tls_process (ssl.c) keeps the client key-method order during soft reset.
+func (c *tlsClient) exchangeKeyMethod(connection *tls.Conn, mustNegotiate time.Time, renegotiating bool) (*tlsClientKeyExchange, error) {
 	clientKeySource, err := generateTLSKeyMethodKeySource(true)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	username, password := c.parent.sessionCredentials(c.useActiveAuthToken)
-	selectedAuth := c.parent.options.DataChannel.Auth
-	if selectedAuth == "" {
-		selectedAuth = "SHA1"
-	}
-	localOptionsString := buildTLSOptionsStringWithMTU(
-		c.remote.remote.Protocol,
-		true,
-		c.parent.options.TLS.Auth.IsSet(),
-		c.parent.dataPlane.compression,
-		tlsPreferredCipher(c.parent.options),
-		selectedAuth,
-		c.parent.options.DataChannel.MTU,
-	)
-	keyMethodPayload, err := buildTLSKeyMethod2Payload(false, tlsKeyMethodMessage{
-		OptionsString: localOptionsString,
+	username, password := c.sessionCredentials(renegotiating || c.useActiveAuthToken)
+	payload, err := buildTLSKeyMethod2Payload(false, tlsKeyMethodMessage{
+		OptionsString: c.localOptionsString,
 		Username:      username,
 		Password:      password,
-		PeerInfo:      buildTLSPeerInfo(c.parent.options, c.parent.options.Pull.Enabled),
+		PeerInfo:      buildTLSPeerInfo(c.options, c.options.Pull.Enabled),
 		KeySource:     clientKeySource,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	c.clientKeySource = clientKeySource
-	c.localOptionsString = localOptionsString
-	_, err = c.tlsConnection.Write(keyMethodPayload)
+	_, err = connection.Write(payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	controlRecord, err := readTLSControlRecord(c.tlsConnection, mustNegotiate)
+	record, err := readTLSControlRecord(connection, mustNegotiate)
 	if err != nil {
 		if E.IsTimeout(err) {
-			return E.Extend(ErrHandshakeTimeout, "key method exchange")
+			if renegotiating {
+				return nil, E.Extend(ErrHandshakeTimeout, "renegotiated key method exchange")
+			}
+			return nil, E.Extend(ErrHandshakeTimeout, "key method exchange")
 		}
-		return err
+		return nil, err
 	}
-	if isAuthFailedPayload(controlRecord) {
-		return c.authFailedError(controlRecord)
+	if isAuthFailedPayload(record) {
+		return nil, c.authFailedError(record)
 	}
-	serverMessage, err := parseTLSKeyMethod2Payload(controlRecord, true)
+	serverMessage, err := parseTLSKeyMethod2Payload(record, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	c.serverKeySource = serverMessage.KeySource
-	c.peerInfo = serverMessage.PeerInfo
-	c.remoteCipherName = extractRemoteCipherName(serverMessage.OptionsString)
-	return nil
+	return &tlsClientKeyExchange{clientKeySource: clientKeySource, server: serverMessage}, nil
 }
 
-func (c *tlsClient) configureP2PDataChannel() (string, string, error) {
-	selectedCipher, err := selectP2PCipher(c.parent.options, c.peerInfo)
+func (c *tlsClient) configureP2PDataChannel(connection *tls.Conn, peerInfo string) (string, string, error) {
+	selectedCipher, err := selectP2PCipher(c.options, peerInfo)
 	if err != nil {
 		return "", "", err
 	}
-	selectedAuth := c.parent.options.DataChannel.Auth
+	selectedAuth := c.options.DataChannel.Auth
 	if selectedAuth == "" {
 		selectedAuth = "SHA1"
 	}
-	if !peerSupportsIVProtoFlag(c.peerInfo, tlsIVProtoNCPP2P) || !peerSupportsIVProtoFlag(c.peerInfo, tlsIVProtoDataV2) {
+	if !peerSupportsIVProtoFlag(peerInfo, tlsIVProtoNCPP2P) || !peerSupportsIVProtoFlag(peerInfo, tlsIVProtoDataV2) {
 		return selectedCipher, selectedAuth, nil
 	}
 	peerID := uint32(0x76706e)
-	if peerSupportsIVProtoFlag(c.peerInfo, tlsIVProtoTLSKeyExport) {
-		connectionState := c.tlsConnection.ConnectionState()
+	if peerSupportsIVProtoFlag(peerInfo, tlsIVProtoTLSKeyExport) {
+		connectionState := connection.ConnectionState()
 		peerIDMaterial, exportErr := connectionState.ExportKeyingMaterial("EXPORTER-OpenVPN-p2p-peerid", nil, 3)
 		if exportErr != nil {
 			return "", "", E.Cause(exportErr, "derive p2p peer id")
@@ -584,14 +504,18 @@ func (c *tlsClient) configureP2PDataChannel() (string, string, error) {
 	return selectedCipher, selectedAuth, nil
 }
 
-func (c *tlsClient) p2pUsesKeyMaterialExport() bool {
-	return !c.parent.options.Pull.Enabled &&
-		peerSupportsIVProtoFlag(c.peerInfo, tlsIVProtoNCPP2P) &&
-		peerSupportsIVProtoFlag(c.peerInfo, tlsIVProtoTLSKeyExport)
+func (c *tlsClient) deriveDataCodec(connection *tls.Conn, exchange *tlsClientKeyExchange) (dataCodec, error) {
+	useKeyMaterialExport := tunnelUsesKeyMaterialExport(c.tunnel.snapshot()) ||
+		(!c.options.Pull.Enabled &&
+			peerSupportsIVProtoFlag(exchange.server.PeerInfo, tlsIVProtoNCPP2P) &&
+			peerSupportsIVProtoFlag(exchange.server.PeerInfo, tlsIVProtoTLSKeyExport))
+	keyMaterial, err := deriveTLSKeyMaterial(connection, useKeyMaterialExport, exchange.clientKeySource, exchange.server.KeySource, c.sessionManager, false)
+	if err != nil {
+		return nil, err
+	}
+	return newTLSDataCodec(keyMaterial, false, c.remoteSelectedCipher, c.remoteSelectedAuth, c.options.DataChannel.ReplayWindow, c.options.DataChannel.ReplayWindowTime)
 }
 
-// Upstream tls_process (ssl.c) keeps the client key-method order during
-// soft reset.
 func (c *tlsClient) runRenegotiation(channel *tlsControlChannel, mustNegotiate time.Time) (dataCodec, error) {
 	tlsConnection := tls.Client(channel, c.tlsConfiguration)
 	deadlineErr := tlsConnection.SetDeadline(mustNegotiate)
@@ -603,66 +527,11 @@ func (c *tlsClient) runRenegotiation(channel *tlsControlChannel, mustNegotiate t
 		return nil, handshakeErr
 	}
 	channel.setTLSConnection(tlsConnection)
-	clientKeySource, err := generateTLSKeyMethodKeySource(true)
+	exchange, err := c.exchangeKeyMethod(tlsConnection, mustNegotiate, true)
 	if err != nil {
 		return nil, err
 	}
-	username, password := c.parent.sessionCredentials(true)
-	keyMethodPayload, err := buildTLSKeyMethod2Payload(false, tlsKeyMethodMessage{
-		OptionsString: c.localOptionsString,
-		Username:      username,
-		Password:      password,
-		PeerInfo:      buildTLSPeerInfo(c.parent.options, c.parent.options.Pull.Enabled),
-		KeySource:     clientKeySource,
-	})
-	if err != nil {
-		return nil, err
-	}
-	_, writeErr := tlsConnection.Write(keyMethodPayload)
-	if writeErr != nil {
-		return nil, writeErr
-	}
-	controlRecord, err := readTLSControlRecord(tlsConnection, mustNegotiate)
-	if err != nil {
-		if E.IsTimeout(err) {
-			return nil, E.Extend(ErrHandshakeTimeout, "renegotiated key method exchange")
-		}
-		return nil, err
-	}
-	if isAuthFailedPayload(controlRecord) {
-		return nil, c.authFailedError(controlRecord)
-	}
-	serverMessage, err := parseTLSKeyMethod2Payload(controlRecord, true)
-	if err != nil {
-		return nil, err
-	}
-	remoteSessionID, hasRemoteSessionID := c.sessionManager.RemoteSessionID()
-	if !hasRemoteSessionID {
-		return nil, E.New("missing remote session id for renegotiation")
-	}
-	keyMaterial, err := deriveRenegotiatedKeyMaterial(
-		tlsConnection,
-		tunnelUsesKeyMaterialExport(c.parent.TunnelConfiguration()) ||
-			(!c.parent.options.Pull.Enabled &&
-				peerSupportsIVProtoFlag(serverMessage.PeerInfo, tlsIVProtoNCPP2P) &&
-				peerSupportsIVProtoFlag(serverMessage.PeerInfo, tlsIVProtoTLSKeyExport)),
-		clientKeySource,
-		serverMessage.KeySource,
-		c.sessionManager.LocalSessionID(),
-		remoteSessionID,
-		false,
-	)
-	if err != nil {
-		return nil, err
-	}
-	newCodec, err := newTLSDataCodec(
-		keyMaterial,
-		false,
-		c.remoteSelectedCipher,
-		c.remoteSelectedAuth,
-		c.parent.options.DataChannel.ReplayWindow,
-		c.parent.options.DataChannel.ReplayWindowTime,
-	)
+	newCodec, err := c.deriveDataCodec(tlsConnection, exchange)
 	if err != nil {
 		return nil, err
 	}

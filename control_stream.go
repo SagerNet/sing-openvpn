@@ -116,13 +116,9 @@ func awaitPrimaryControlStream(changed chan struct{}, deadline time.Time) error 
 	}
 }
 
-func (s *tlsPeerSession) primaryControlChannel() *tlsControlChannel {
-	return s.controlStream.currentChannel()
-}
-
-func (s *tlsPeerSession) readControlChannelRecord(deadline time.Time) ([]byte, error) {
+func (s *tlsPrimaryControlStream) readRecord(deadline time.Time) ([]byte, error) {
 	for {
-		connection, sequence, changed := s.controlStream.snapshot()
+		connection, sequence, changed := s.snapshot()
 		if connection == nil {
 			waitErr := awaitPrimaryControlStream(changed, deadline)
 			if waitErr != nil {
@@ -142,18 +138,18 @@ func (s *tlsPeerSession) readControlChannelRecord(deadline time.Time) ([]byte, e
 			}
 			continue
 		}
-		if !s.controlStream.isCurrent(sequence) {
+		if !s.isCurrent(sequence) {
 			continue
 		}
 		return record, nil
 	}
 }
 
-func (s *tlsPeerSession) writeControlChannelPayload(payload []byte, deadline time.Time) error {
-	s.controlStream.writeAccess.Lock()
-	defer s.controlStream.writeAccess.Unlock()
+func (s *tlsPrimaryControlStream) writePayload(payload []byte, deadline time.Time) error {
+	s.writeAccess.Lock()
+	defer s.writeAccess.Unlock()
 	for {
-		connection, _, changed := s.controlStream.snapshot()
+		connection, _, changed := s.snapshot()
 		if connection != nil {
 			_, err := connection.Write(payload)
 			return err

@@ -9,9 +9,9 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-func (c *tlsClient) pullConfigurationAndCipher() (string, string, error) {
+func (c *tlsClient) pullConfigurationAndCipher(remoteCipherName string) (string, string, error) {
 	selectedCipher := ""
-	selectedAuth := c.parent.options.DataChannel.Auth
+	selectedAuth := c.options.DataChannel.Auth
 	if selectedAuth == "" {
 		selectedAuth = "SHA1"
 	}
@@ -19,13 +19,16 @@ func (c *tlsClient) pullConfigurationAndCipher() (string, string, error) {
 	pushContinuationPending := false
 	authenticationPending := false
 	now := time.Now()
-	deadline := now.Add(c.parent.options.Timing.HandWindow)
-	writeErr := c.writeControlChannelPayload(tlsControlStringPayload([]byte(pushRequestPayload)), deadline)
+	deadline := now.Add(c.options.Timing.HandWindow)
+	writeErr := c.control.writePayload(tlsControlStringPayload([]byte(pushRequestPayload)), deadline)
 	if writeErr != nil {
 		return "", "", writeErr
 	}
 	nextPushRequest := now.Add(tlsPushRequestResendInterval)
-	pingRestart := c.prePullPingRestart()
+	pingRestart := c.tunnel.snapshot().PingRestart
+	if c.options.Timing.PingRestartDisabled {
+		pingRestart = 0
+	}
 	for time.Now().Before(deadline) {
 		readDeadline := deadline
 		if nextPushRequest.Before(readDeadline) {
@@ -39,7 +42,7 @@ func (c *tlsClient) pullConfigurationAndCipher() (string, string, error) {
 				readDeadline = pingDeadline
 			}
 		}
-		controlRecord, readErr := c.readControlChannelRecord(readDeadline)
+		controlRecord, readErr := c.control.readRecord(readDeadline)
 		if readErr != nil {
 			cancelErr := c.canceledChallengeError()
 			if cancelErr != nil {
@@ -56,7 +59,7 @@ func (c *tlsClient) pullConfigurationAndCipher() (string, string, error) {
 				}
 			}
 			if !now.Before(nextPushRequest) {
-				writeErr = c.writeControlChannelPayload(tlsControlStringPayload([]byte(pushRequestPayload)), deadline)
+				writeErr = c.control.writePayload(tlsControlStringPayload([]byte(pushRequestPayload)), deadline)
 				if writeErr != nil {
 					return "", "", writeErr
 				}
@@ -68,9 +71,9 @@ func (c *tlsClient) pullConfigurationAndCipher() (string, string, error) {
 		case tlsControlDirectiveAuthFailed:
 			return "", "", c.authFailedError(controlRecord)
 		case tlsControlDirectiveAuthPending:
-			deadline = authPendingDeadline(c.parent.options, controlRecord)
+			deadline = authPendingDeadline(c.options, controlRecord)
 			authenticationPending = true
-			c.parent.updateChallengeDeadline(c, deadline)
+			c.authentication.updateChallengeDeadline(c, deadline)
 			continue
 		case tlsControlDirectiveRestart:
 			return "", "", newServerRestartError(controlRecord)
@@ -96,17 +99,17 @@ func (c *tlsClient) pullConfigurationAndCipher() (string, string, error) {
 					accumulatedPushReplyLines[0],
 					accumulatedPushReplyLines[1:],
 					c.remoteTransportAddress(),
-					c.parent.options.Pull.Filters,
+					c.options.Pull.Filters,
 				)
 				accumulatedPushReplyLines = nil
 			} else {
-				decodedPushedOptions, continuation, decoded = decodePushReplyPayloadWithFilters(controlRecord, c.remoteTransportAddress(), c.parent.options.Pull.Filters)
+				decodedPushedOptions, continuation, decoded = decodePushReplyPayloadWithFilters(controlRecord, c.remoteTransportAddress(), c.options.Pull.Filters)
 				pushContinuationPending = continuation == 2
 			}
 			if !decoded || pushContinuationPending {
 				continue
 			}
-			applyErr := c.applyDecodedPushedOptions(decodedPushedOptions)
+			applyErr := c.applyDecodedPushedOptions(decodedPushedOptions, true)
 			if applyErr != nil {
 				return "", "", applyErr
 			}
@@ -118,7 +121,7 @@ func (c *tlsClient) pullConfigurationAndCipher() (string, string, error) {
 			}
 			if continuation != 2 {
 				if selectedCipher == "" {
-					resolvedCipher, resolveErr := selectPulledCipher(c.parent.options, c.remoteCipherName)
+					resolvedCipher, resolveErr := selectPulledCipher(c.options, remoteCipherName)
 					if resolveErr != nil {
 						return "", "", resolveErr
 					}
@@ -145,7 +148,7 @@ func (c *tlsClient) controlMessageLoop() {
 			return
 		default:
 		}
-		controlRecord, err := c.readControlChannelRecord(time.Now().Add(time.Second))
+		controlRecord, err := c.control.readRecord(time.Now().Add(time.Second))
 		if err != nil {
 			if E.IsTimeout(err) {
 				continue
@@ -174,32 +177,25 @@ func (c *tlsClient) remoteTransportAddress() netip.Addr {
 // Upstream process_explicit_exit_notification_init (sig.c) sends EXIT over
 // the control channel when cc-exit is negotiated.
 func (c *tlsClient) sendExplicitExitNotifyIfRequested() {
-	if c.parent == nil {
-		return
-	}
 	if !strings.HasPrefix(c.remote.remote.Protocol, "udp") {
 		return
 	}
-	tunnelConfiguration := c.parent.TunnelConfiguration()
+	tunnelConfiguration := c.tunnel.snapshot()
 	notifyCount := int(tunnelConfiguration.ExplicitExitNotify)
 	if notifyCount <= 0 {
 		return
 	}
-	if c.controlChannel == nil {
+	primaryChannel := c.control.currentChannel()
+	if primaryChannel == nil {
 		return
 	}
 	if shouldSendCCExitOverControlChannel(tunnelConfiguration) {
-		primaryChannel := c.primaryControlChannel()
-		if primaryChannel == nil {
-			return
-		}
 		exitDeadline := time.Now().Add(time.Second)
 		_ = primaryChannel.SetWriteDeadline(exitDeadline)
-		_ = c.writeControlChannelPayload(tlsControlChannelExitPayload, exitDeadline)
+		_ = c.control.writePayload(tlsControlChannelExitPayload, exitDeadline)
 		return
 	}
-	primaryCodec, _ := c.currentPrimaryKey()
-	if primaryCodec == nil {
+	if c.keys.current().codec == nil {
 		return
 	}
 	// Upstream process_explicit_exit_notification_timer_wakeup (forward.c)

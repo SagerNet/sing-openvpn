@@ -31,8 +31,8 @@ type tlsControlChannel struct {
 	protection       tlsControlProtection
 	outgoing         *proto.OutgoingReliableState
 	incoming         *proto.IncomingReliableState
-	onDataPackets    func([]*proto.Packet)
-	onSoftReset      func(*proto.Packet)
+	rekey            *tlsRenegotiator
+	activity         *tlsControlActivity
 	wrappedClientKey []byte
 	readChunks       chan []byte
 	closeOnce        sync.Once
@@ -45,17 +45,14 @@ type tlsControlChannel struct {
 	deadlineAccess   sync.Mutex
 	readDeadline     time.Time
 	writeDeadline    time.Time
-	activityAccess   sync.RWMutex
-	readActivity     func()
-	writeActivity    func()
 	tlsAccess        sync.RWMutex
 	tlsConnection    *tls.Conn
+}
 
-	// Upstream tls_pre_decrypt keeps every live key_state addressable by
-	// key_id.  The root channel remains the sole packet reader and dispatches
-	// packets to the reliable/TLS channel which owns that key-id.
-	renegotiationAccess   sync.Mutex
-	renegotiationChannels map[uint8]*tlsControlChannel
+type tlsControlActivity struct {
+	access sync.RWMutex
+	read   func()
+	write  func()
 }
 
 func (c *tlsControlChannel) setTLSConnection(connection *tls.Conn) {
@@ -74,93 +71,45 @@ func newTLSControlChannel(
 	packetConnection proto.PacketConnection,
 	sessionManager *proto.SessionManager,
 	protection tlsControlProtection,
-	onDataPackets func([]*proto.Packet),
-	onSoftReset func(*proto.Packet),
+	rekey *tlsRenegotiator,
+	activity *tlsControlActivity,
 ) *tlsControlChannel {
 	return &tlsControlChannel{
-		packetConnection:      packetConnection,
-		sessionManager:        sessionManager,
-		protection:            protection,
-		outgoing:              proto.NewOutgoingReliableState(),
-		incoming:              proto.NewIncomingReliableState(),
-		onDataPackets:         onDataPackets,
-		onSoftReset:           onSoftReset,
-		readChunks:            make(chan []byte, 32),
-		closed:                make(chan struct{}),
-		renegotiationChannels: make(map[uint8]*tlsControlChannel),
+		packetConnection: packetConnection,
+		sessionManager:   sessionManager,
+		protection:       protection,
+		outgoing:         proto.NewOutgoingReliableState(),
+		incoming:         proto.NewIncomingReliableState(),
+		rekey:            rekey,
+		activity:         activity,
+		readChunks:       make(chan []byte, 32),
+		closed:           make(chan struct{}),
 	}
 }
 
-func (c *tlsControlChannel) registerRenegotiationChannel(keyID uint8, channel *tlsControlChannel) error {
-	readActivity, writeActivity := c.activityObservers()
-	channel.setActivityObservers(readActivity, writeActivity)
-	c.renegotiationAccess.Lock()
-	defer c.renegotiationAccess.Unlock()
-	select {
-	case <-c.closed:
-		return net.ErrClosed
-	default:
-	}
-	c.renegotiationChannels[keyID] = channel
-	return nil
+func (a *tlsControlActivity) setObservers(read, write func()) {
+	a.access.Lock()
+	a.read = read
+	a.write = write
+	a.access.Unlock()
 }
 
-func (c *tlsControlChannel) setActivityObservers(readActivity func(), writeActivity func()) {
-	c.activityAccess.Lock()
-	c.readActivity = readActivity
-	c.writeActivity = writeActivity
-	c.activityAccess.Unlock()
-	c.renegotiationAccess.Lock()
-	children := make([]*tlsControlChannel, 0, len(c.renegotiationChannels))
-	for _, child := range c.renegotiationChannels {
-		children = append(children, child)
-	}
-	c.renegotiationAccess.Unlock()
-	for _, child := range children {
-		child.setActivityObservers(readActivity, writeActivity)
+func (a *tlsControlActivity) markRead() {
+	a.access.RLock()
+	read := a.read
+	a.access.RUnlock()
+	if read != nil {
+		read()
 	}
 }
 
-func (c *tlsControlChannel) activityObservers() (func(), func()) {
-	c.activityAccess.RLock()
-	defer c.activityAccess.RUnlock()
-	return c.readActivity, c.writeActivity
-}
-
-func (c *tlsControlChannel) markReadActivity() {
-	readActivity, _ := c.activityObservers()
-	if readActivity != nil {
-		readActivity()
+func (a *tlsControlActivity) markWrite() {
+	a.access.RLock()
+	write := a.write
+	a.access.RUnlock()
+	if write != nil {
+		write()
 	}
-}
-
-func (c *tlsControlChannel) markWriteActivity() {
-	_, writeActivity := c.activityObservers()
-	if writeActivity != nil {
-		writeActivity()
-	}
-}
-
-func (c *tlsControlChannel) unregisterRenegotiationChannel(keyID uint8, channel *tlsControlChannel) {
-	c.renegotiationAccess.Lock()
-	if c.renegotiationChannels[keyID] == channel {
-		delete(c.renegotiationChannels, keyID)
-	}
-	c.renegotiationAccess.Unlock()
-}
-
-func (c *tlsControlChannel) routeToRenegotiationChannel(packet *proto.Packet) bool {
-	if packet == nil || packet.KeyID == 0 {
-		return false
-	}
-	c.renegotiationAccess.Lock()
-	channel := c.renegotiationChannels[packet.KeyID]
-	c.renegotiationAccess.Unlock()
-	if channel == nil {
-		return false
-	}
-	channel.processIncomingControlPacket(packet)
-	return true
 }
 
 func (c *tlsControlChannel) seedIncomingPacket(packet *proto.Packet) {
@@ -436,7 +385,7 @@ func (c *tlsControlChannel) currentWriteDeadline() (time.Time, bool) {
 	return c.writeDeadline, !c.writeDeadline.IsZero()
 }
 
-func (c *tlsControlChannel) runReader() {
+func (c *tlsControlChannel) runReader(onDataPackets func([]*proto.Packet)) {
 	defer c.loopWaitGroup.Done()
 	for {
 		select {
@@ -453,8 +402,8 @@ func (c *tlsControlChannel) runReader() {
 		dataPackets := make([]*proto.Packet, 0, len(rawPacketBuffers))
 		dataPacketBuffers := make([]*buf.Buffer, 0, len(rawPacketBuffers))
 		flushDataPackets := func() {
-			if len(dataPackets) > 0 && c.onDataPackets != nil {
-				c.onDataPackets(dataPackets)
+			if len(dataPackets) > 0 {
+				onDataPackets(dataPackets)
 			}
 			buf.ReleaseMulti(dataPacketBuffers)
 			dataPackets = dataPackets[:0]
@@ -478,7 +427,7 @@ func (c *tlsControlChannel) runReader() {
 			}
 			rawPacketBuffer.Release()
 			flushDataPackets()
-			if c.routeToRenegotiationChannel(packet) {
+			if c.rekey.routeControlPacket(packet) {
 				continue
 			}
 			if !c.processIncomingControlPacket(packet) {
@@ -531,19 +480,19 @@ func (c *tlsControlChannel) processIncomingControlPacket(packet *proto.Packet) b
 			return true
 		}
 		c.outgoing.OnIncomingPacket(packet)
-		c.markReadActivity()
+		c.activity.markRead()
 		return true
 	}
 	if packet.Opcode == proto.OpcodeControlSoftResetV1 {
 		if !c.sessionManager.ValidateIncomingLocalSessionID(packet) {
 			return true
 		}
-		if c.onSoftReset != nil {
-			c.markReadActivity()
-			c.onSoftReset(packet)
+		if c.rekey != nil {
+			c.activity.markRead()
+			c.rekey.handleIncomingSoftReset(packet)
 		} else {
 			c.outgoing.OnIncomingPacket(packet)
-			c.markReadActivity()
+			c.activity.markRead()
 		}
 		return true
 	}
@@ -554,7 +503,7 @@ func (c *tlsControlChannel) processIncomingControlPacket(packet *proto.Packet) b
 		return true
 	}
 	c.outgoing.OnIncomingPacket(packet)
-	c.markReadActivity()
+	c.activity.markRead()
 	if packet.Opcode == proto.OpcodeAcknowledgmentV1 {
 		return true
 	}
@@ -648,12 +597,10 @@ func (c *tlsControlChannel) newAcknowledgmentPacket() (*proto.Packet, error) {
 
 func (c *tlsControlChannel) shutdown() {
 	c.closeOnce.Do(func() {
-		close(c.closed)
-		c.renegotiationAccess.Lock()
-		for _, channel := range c.renegotiationChannels {
-			channel.shutdown()
+		if c.rekey != nil {
+			c.rekey.shutdownChannels()
 		}
-		c.renegotiationAccess.Unlock()
+		close(c.closed)
 	})
 }
 
@@ -687,7 +634,7 @@ func (c *tlsControlChannel) writePacket(packet *proto.Packet) {
 		}
 		return
 	}
-	c.markWriteActivity()
+	c.activity.markWrite()
 }
 
 func (c *tlsControlChannel) shouldSendWrappedClientKey(packet *proto.Packet) bool {

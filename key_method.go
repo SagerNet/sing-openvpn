@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/binary"
 	"hash"
 	"io"
@@ -544,6 +545,47 @@ func openvpnPRF(secret []byte, label string, clientSeed, serverSeed, clientSessi
 	combinedSeed = append(combinedSeed, clientSessionID...)
 	combinedSeed = append(combinedSeed, serverSessionID...)
 	return openvpnTLS1PRF(secret, combinedSeed, outputLength)
+}
+
+// Upstream generate_key_expansion uses EKM when negotiated, otherwise
+// the OpenVPN TLS 1.0 PRF over key sources and session IDs.
+func deriveTLSKeyMaterial(
+	tlsConnection *tls.Conn,
+	useKeyMaterialExport bool,
+	clientKeySource tlsKeyMethodKeySource,
+	serverKeySource tlsKeyMethodKeySource,
+	sessionManager *proto.SessionManager,
+	server bool,
+) ([]byte, error) {
+	if useKeyMaterialExport {
+		connectionState := tlsConnection.ConnectionState()
+		return connectionState.ExportKeyingMaterial("EXPORTER-OpenVPN-datakeys", nil, tlsPRFKeyMaterialLength)
+	}
+	if len(clientKeySource.PreMaster) != 48 ||
+		len(clientKeySource.Random1) != 32 || len(clientKeySource.Random2) != 32 ||
+		len(serverKeySource.Random1) != 32 || len(serverKeySource.Random2) != 32 {
+		return nil, E.New("incomplete key source material for PRF derivation")
+	}
+	remoteSessionID, hasRemoteSessionID := sessionManager.RemoteSessionID()
+	if !hasRemoteSessionID {
+		return nil, E.New("missing remote session id for PRF derivation")
+	}
+	localSessionID := sessionManager.LocalSessionID()
+	clientSessionID := localSessionID
+	serverSessionID := remoteSessionID
+	if server {
+		clientSessionID = remoteSessionID
+		serverSessionID = localSessionID
+	}
+	return deriveTLSKeyMaterialPRF(
+		clientKeySource.PreMaster,
+		clientKeySource.Random1,
+		serverKeySource.Random1,
+		clientKeySource.Random2,
+		serverKeySource.Random2,
+		clientSessionID,
+		serverSessionID,
+	), nil
 }
 
 func deriveTLSKeyMaterialPRF(clientPreMaster, clientRandom1, serverRandom1, clientRandom2, serverRandom2 []byte, clientSessionID, serverSessionID proto.SessionID) []byte {

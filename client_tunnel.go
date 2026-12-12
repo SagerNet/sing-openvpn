@@ -9,103 +9,123 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-type clientTunnelState struct {
+type clientTunnel struct {
+	dispatcher               *clientTunnelConfigurationDispatcher
+	signalStateChanged       func()
+	loops                    sync.WaitGroup
+	data                     clientSessionData
 	access                   sync.RWMutex
 	configuration            TunnelConfiguration
-	authToken                string
-	authTokenUser            string
 	pulledOptionsReceived    bool
 	modernDNSConfigured      bool
 	modernSearchDomains      []string
-	deferInitialEvent        bool
 	pullFilterRejection      string
 	compressionPushRejection string
-	dispatcher               clientTunnelConfigurationDispatcher
 }
 
-type clientTunnelConfigurationDispatcher struct {
-	events  []TunnelConfigurationEvent
-	wake    chan struct{}
-	started bool
-	stopped bool
+func (c *Client) newTunnel(remote clientRemote) *clientTunnel {
+	configuration := buildInitialTunnelConfiguration(c.options)
+	configuration.ExplicitExitNotify = c.options.Transport.ExplicitExitNotify
+	if c.options.Pull.Enabled && strings.HasPrefix(remote.remote.Protocol, "udp") && c.options.Timing.PingRestart == 0 && !c.options.Timing.PingRestartDisabled {
+		configuration.PingRestart = prePullInitialPingRestart
+	}
+	previous := c.tunnel.Load().snapshot()
+	configuration.AuthToken = previous.AuthToken
+	configuration.AuthTokenUser = previous.AuthTokenUser
+	tunnel := &clientTunnel{
+		dispatcher:         &c.dispatcher,
+		signalStateChanged: c.signalStateChanged,
+		configuration:      configuration,
+		data: clientSessionData{
+			dataPlane:             &c.dataPlane,
+			incomingPacketDropLog: droppedPacketLog{logger: c.options.Logger, ctx: c.options.Context},
+			outgoingPacketDropLog: droppedPacketLog{logger: c.options.Logger, ctx: c.options.Context},
+		},
+	}
+	tunnel.data.framing.Store(newDataChannelFraming(c.dataPlane.compression, c.options.DataChannel.Fragment, c.dataPlane.allowCompressionPolicy))
+	c.tunnel.Store(tunnel)
+	return tunnel
+}
+
+func (t *clientTunnel) startLoop(loop func()) {
+	t.loops.Add(1)
+	go func() {
+		defer t.loops.Done()
+		loop()
+	}()
+}
+
+func (t *clientTunnel) snapshot() TunnelConfiguration {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.configuration
 }
 
 func (c *Client) TunnelConfiguration() TunnelConfiguration {
-	c.tunnel.access.RLock()
-	defer c.tunnel.access.RUnlock()
-	return cloneTunnelConfiguration(c.tunnel.configuration)
+	return cloneTunnelConfiguration(c.tunnel.Load().snapshot())
 }
 
-func (c *Client) emitTunnelConfigurationEvent(reason TunnelConfigurationEventReason) {
-	if c.options.OnTunnelConfiguration == nil {
+type clientTunnelEvent struct {
+	tunnel *clientTunnel
+	event  TunnelConfigurationEvent
+}
+
+type clientTunnelConfigurationDispatcher struct {
+	ready   *sync.Cond
+	events  []clientTunnelEvent
+	stopped bool
+}
+
+func (t *clientTunnel) publish(reason TunnelConfigurationEventReason) {
+	d := t.dispatcher
+	if d.ready == nil {
 		return
 	}
-	c.tunnel.access.Lock()
-	configurationSnapshot := cloneTunnelConfiguration(c.tunnel.configuration)
-	eventQueued := c.enqueueTunnelConfigurationEventLocked(TunnelConfigurationEvent{
+	event := TunnelConfigurationEvent{
 		Reason:        reason,
-		Configuration: configurationSnapshot,
-	})
-	c.tunnel.access.Unlock()
-	if eventQueued {
-		c.signalTunnelConfigurationEvent()
+		Configuration: cloneTunnelConfiguration(t.snapshot()),
 	}
+	d.ready.L.Lock()
+	if !d.stopped {
+		d.events = append(d.events, clientTunnelEvent{tunnel: t, event: event})
+		d.ready.Signal()
+	}
+	d.ready.L.Unlock()
 }
 
-func (c *Client) startTunnelConfigurationDispatcher() {
-	if c.options.OnTunnelConfiguration == nil {
-		return
-	}
-	c.tunnel.access.Lock()
-	if c.tunnel.dispatcher.started || c.tunnel.dispatcher.stopped {
-		c.tunnel.access.Unlock()
-		return
-	}
-	c.tunnel.dispatcher.started = true
-	c.tunnel.access.Unlock()
-	go c.runTunnelConfigurationDispatcher()
-}
-
-func (c *Client) enqueueTunnelConfigurationEventLocked(event TunnelConfigurationEvent) bool {
-	if c.options.OnTunnelConfiguration == nil || c.tunnel.dispatcher.stopped {
-		return false
-	}
-	c.tunnel.dispatcher.events = append(c.tunnel.dispatcher.events, event)
-	return true
-}
-
-func (c *Client) signalTunnelConfigurationEvent() {
-	select {
-	case c.tunnel.dispatcher.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (c *Client) runTunnelConfigurationDispatcher() {
+func (d *clientTunnelConfigurationDispatcher) run(callback func(TunnelConfigurationEvent) error, fail func(*clientTunnel, error)) {
 	for {
-		c.tunnel.access.Lock()
-		if c.tunnel.dispatcher.stopped {
-			c.tunnel.dispatcher.events = nil
-			c.tunnel.access.Unlock()
+		d.ready.L.Lock()
+		for len(d.events) == 0 && !d.stopped {
+			d.ready.Wait()
+		}
+		if d.stopped {
+			d.ready.L.Unlock()
 			return
 		}
-		if len(c.tunnel.dispatcher.events) == 0 {
-			c.tunnel.access.Unlock()
-			<-c.tunnel.dispatcher.wake
-			continue
-		}
-		event := c.tunnel.dispatcher.events[0]
-		c.tunnel.dispatcher.events[0] = TunnelConfigurationEvent{}
-		c.tunnel.dispatcher.events = c.tunnel.dispatcher.events[1:]
-		c.tunnel.access.Unlock()
-		err := c.options.OnTunnelConfiguration(event)
+		next := d.events[0]
+		d.events[0] = clientTunnelEvent{}
+		d.events = d.events[1:]
+		d.ready.L.Unlock()
+		err := callback(next.event)
 		if err != nil {
-			c.failSessionForTunnelConfiguration(err)
+			fail(next.tunnel, err)
 		}
 	}
 }
 
-func (c *Client) failSessionForTunnelConfiguration(err error) {
+func (d *clientTunnelConfigurationDispatcher) stop() {
+	if d.ready == nil {
+		return
+	}
+	d.ready.L.Lock()
+	d.stopped = true
+	d.events = nil
+	d.ready.Signal()
+	d.ready.L.Unlock()
+}
+
+func (c *Client) failSessionForTunnelConfiguration(tunnel *clientTunnel, err error) {
 	failure := E.Cause(err, "apply tunnel configuration")
 	if c.options.Logger != nil {
 		c.options.Logger.WarnContext(c.options.Context, failure)
@@ -113,40 +133,48 @@ func (c *Client) failSessionForTunnelConfiguration(err error) {
 	c.lifecycle.access.Lock()
 	session := c.lifecycle.currentSession
 	c.lifecycle.access.Unlock()
-	if session != nil {
+	if session != nil && c.tunnel.Load() == tunnel {
 		session.Fail(failure)
 	}
 }
 
-func (c *Client) stopTunnelConfigurationDispatcher() {
-	c.tunnel.access.Lock()
-	c.tunnel.dispatcher.stopped = true
-	c.tunnel.dispatcher.events = nil
-	c.tunnel.access.Unlock()
-	c.signalTunnelConfigurationEvent()
+func (c *tlsClient) applyDecodedPushedOptions(options pushedOptions, initial bool) error {
+	tunnel := c.tunnel
+	tunnel.access.Lock()
+	firstPush := !tunnel.pulledOptionsReceived
+	tunnel.pulledOptionsReceived = true
+	parseErrors := tunnel.mergePushedOptions(options, c.options.Pull.RouteNoPull)
+	tunnel.pullFilterRejection = options.pullFilterRejection
+	tunnel.compressionPushRejection = ""
+	if firstPush {
+		tunnel.compressionPushRejection = tunnel.data.applyCompression(options)
+	}
+	var rejection error
+	if tunnel.pullFilterRejection != "" {
+		rejection = ErrPullFilterRejected
+	} else if tunnel.compressionPushRejection != "" {
+		rejection = ErrCompressionPushRejected
+	}
+	tunnel.access.Unlock()
+	c.warnPushedOptionParseErrors(parseErrors)
+	if !initial {
+		reason := TunnelConfigurationEventRenegotiation
+		if options.kind == pushOptionsKindUpdate {
+			reason = TunnelConfigurationEventPushUpdate
+		} else if firstPush {
+			reason = TunnelConfigurationEventInitial
+		}
+		tunnel.publish(reason)
+	}
+	if rejection == nil && options.PeerID != nil {
+		c.setPeerID(options.PeerID)
+	}
+	return rejection
 }
 
-type pushedOptionsApplyResult struct {
-	pullFilterRejection      string
-	compressionPushRejection string
-}
-
-func (c *Client) applyPushedOptions(options pushedOptions) pushedOptionsApplyResult {
-	c.tunnel.access.Lock()
-	c.tunnel.pullFilterRejection = options.pullFilterRejection
-	c.tunnel.compressionPushRejection = ""
-	isInitialPulledOptions := !c.tunnel.pulledOptionsReceived
-	deferInitialTunnelEvent := isInitialPulledOptions && c.tunnel.deferInitialEvent
-	eventReason := TunnelConfigurationEventInitial
-	if !isInitialPulledOptions {
-		eventReason = TunnelConfigurationEventRenegotiation
-	}
-	if options.kind == pushOptionsKindUpdate {
-		eventReason = TunnelConfigurationEventPushUpdate
-	}
-	c.tunnel.pulledOptionsReceived = true
-	updatedConfiguration := cloneTunnelConfiguration(c.tunnel.configuration)
-	c.tunnel.modernSearchDomains = appendUniqueStringValues(c.tunnel.modernSearchDomains, options.modernSearchDomains)
+func (t *clientTunnel) mergePushedOptions(options pushedOptions, routeNoPull bool) []pushedOptionParseError {
+	updatedConfiguration := cloneTunnelConfiguration(t.configuration)
+	t.modernSearchDomains = appendUniqueStringValues(t.modernSearchDomains, options.modernSearchDomains)
 	if options.PingRestartEnabled != options.PingExitSet {
 		if options.PingRestartEnabled {
 			updatedConfiguration.PingExit = 0
@@ -185,15 +213,15 @@ func (c *Client) applyPushedOptions(options pushedOptions) pushedOptionsApplyRes
 			updatedConfiguration.TunMTU = options.TunMTU
 		}
 	}
-	if !c.options.Pull.RouteNoPull {
-		if options.modernDNS && !c.tunnel.modernDNSConfigured {
+	if !routeNoPull {
+		if options.modernDNS && !t.modernDNSConfigured {
 			updatedConfiguration.DNS = nil
-			updatedConfiguration.SearchDomains = slices.Clone(c.tunnel.modernSearchDomains)
+			updatedConfiguration.SearchDomains = slices.Clone(t.modernSearchDomains)
 			updatedConfiguration.DNSRoutes = nil
 			updatedConfiguration.DHCPOptions = filterOpenVPNNonDNSDHCPOptions(updatedConfiguration.DHCPOptions)
-			c.tunnel.modernDNSConfigured = true
+			t.modernDNSConfigured = true
 		}
-		if c.tunnel.modernDNSConfigured {
+		if t.modernDNSConfigured {
 			updatedConfiguration.DNS = appendUniqueAddresses(updatedConfiguration.DNS, pushedAddresses(options.modernDNSAddresses))
 			updatedConfiguration.DNSServers = mergeTunnelDNSServers(updatedConfiguration.DNSServers, options.DNSServers)
 			updatedConfiguration.SearchDomains = appendUniqueStringValues(updatedConfiguration.SearchDomains, options.modernSearchDomains)
@@ -222,11 +250,9 @@ func (c *Client) applyPushedOptions(options pushedOptions) pushedOptionsApplyRes
 	}
 	if options.AuthToken != "" {
 		updatedConfiguration.AuthToken = options.AuthToken
-		c.tunnel.authToken = options.AuthToken
 	}
 	if options.AuthTokenUser != "" {
 		updatedConfiguration.AuthTokenUser = options.AuthTokenUser
-		c.tunnel.authTokenUser = options.AuthTokenUser
 	}
 	if options.ExplicitExitNotifySet {
 		updatedConfiguration.ExplicitExitNotify = options.ExplicitExitNotify
@@ -272,7 +298,7 @@ func (c *Client) applyPushedOptions(options pushedOptions) pushedOptionsApplyRes
 			})
 		}
 	}
-	if !c.options.Pull.RouteNoPull {
+	if !routeNoPull {
 		updatedConfiguration.IPv4Routes = appendUniqueTunnelRoutes(updatedConfiguration.IPv4Routes, pushedTunnelRoutes(options.routesByFamily(true), updatedConfiguration.RouteMetric))
 		updatedConfiguration.IPv6Routes = appendUniqueTunnelRoutes(updatedConfiguration.IPv6Routes, pushedTunnelRoutes(options.routesByFamily(false), updatedConfiguration.RouteMetric))
 		for _, excludedRoute := range options.excludedRoutes {
@@ -298,28 +324,8 @@ func (c *Client) applyPushedOptions(options pushedOptions) pushedOptionsApplyRes
 	}
 	fillTunnelRouteGateways(updatedConfiguration.IPv4Routes, ipv4RouteGateway)
 	fillTunnelRouteGateways(updatedConfiguration.IPv6Routes, updatedConfiguration.VPNGatewayIPv6)
-	c.tunnel.configuration = updatedConfiguration
-	if isInitialPulledOptions {
-		c.maybeReconfigureDataFramingFromPushedOptions(options)
-	}
-	c.warnPushedOptionParseErrors(parseErrors)
-	configurationSnapshot := cloneTunnelConfiguration(c.tunnel.configuration)
-	eventQueued := false
-	if !deferInitialTunnelEvent {
-		eventQueued = c.enqueueTunnelConfigurationEventLocked(TunnelConfigurationEvent{
-			Reason:        eventReason,
-			Configuration: configurationSnapshot,
-		})
-	}
-	applyResult := pushedOptionsApplyResult{
-		pullFilterRejection:      c.tunnel.pullFilterRejection,
-		compressionPushRejection: c.tunnel.compressionPushRejection,
-	}
-	c.tunnel.access.Unlock()
-	if eventQueued {
-		c.signalTunnelConfigurationEvent()
-	}
-	return applyResult
+	t.configuration = updatedConfiguration
+	return parseErrors
 }
 
 func mergeTunnelDNSServers(destination []TunnelDNSServer, servers []TunnelDNSServer) []TunnelDNSServer {
@@ -342,62 +348,17 @@ func mergeTunnelDNSServers(destination []TunnelDNSServer, servers []TunnelDNSSer
 	return merged
 }
 
-func (c *Client) setInitialTunnelEventDeferred(deferred bool) {
+func (c *tlsClient) clearAuthToken() bool {
+	stagedUsername := c.authentication.loadStagedCredentials().username
 	c.tunnel.access.Lock()
-	c.tunnel.deferInitialEvent = deferred
-	c.tunnel.access.Unlock()
-}
-
-func (c *Client) clearAuthToken() bool {
-	stagedUsername := c.loadStagedCredentials().username
-	c.tunnel.access.Lock()
-	tokenConfiguration := TunnelConfiguration{
-		AuthToken:     c.tunnel.authToken,
-		AuthTokenUser: c.tunnel.authTokenUser,
-	}
-	_, _, tokenDefined := resolveAuthTokenCredentials(c.options, tokenConfiguration, stagedUsername)
-	c.tunnel.authToken = ""
-	c.tunnel.authTokenUser = ""
+	_, _, tokenDefined := resolveAuthTokenCredentials(c.options.Authentication, c.tunnel.configuration, stagedUsername)
 	c.tunnel.configuration.AuthToken = ""
 	c.tunnel.configuration.AuthTokenUser = ""
 	c.tunnel.access.Unlock()
 	return tokenDefined
 }
 
-func (c *Client) maybeReconfigureDataFramingFromPushedOptions(options pushedOptions) {
-	if len(options.CompressionDirectives) == 0 {
-		return
-	}
-	// Upstream apply_push_options (options.c) replays every pushed compress
-	// and comp-lzo directive through add_option in wire order, on top of the
-	// compression state the local configuration already established.
-	pushedCompression := c.dataPlane.compression
-	rejectionParts := make([]string, 0, len(options.CompressionDirectives))
-	for _, directive := range options.CompressionDirectives {
-		rejectionPart := directive.Name
-		if directive.Value != "" {
-			rejectionPart += " " + directive.Value
-		}
-		rejectionParts = append(rejectionParts, rejectionPart)
-		err := pushedCompression.apply(directive)
-		if err != nil {
-			c.tunnel.compressionPushRejection = strings.Join(rejectionParts, "; ")
-			return
-		}
-	}
-	// Upstream check_compression_settings_valid (comp.c) rejects the merged
-	// compression state whenever it is non-stub under --allow-compression no.
-	if c.dataPlane.allowCompressionPolicy == allowCompressionStubOnly && pushedCompression.nonStubEnabled() {
-		c.tunnel.compressionPushRejection = strings.Join(rejectionParts, "; ")
-		return
-	}
-	if pushedCompression == c.dataPlane.compression {
-		return
-	}
-	c.dataPlane.framing.Store(newDataChannelFraming(pushedCompression, c.options.DataChannel.Fragment, c.dataPlane.allowCompressionPolicy))
-}
-
-func (c *Client) warnPushedOptionParseErrors(parseErrors []pushedOptionParseError) {
+func (c *tlsClient) warnPushedOptionParseErrors(parseErrors []pushedOptionParseError) {
 	var ignoredOptions []string
 	for _, parseErr := range parseErrors {
 		if parseErr.Err == nil {
@@ -443,13 +404,15 @@ func appendUniqueStringValues(destination []string, values []string) []string {
 }
 
 func (c *Client) PullFilterRejection() string {
-	c.tunnel.access.RLock()
-	defer c.tunnel.access.RUnlock()
-	return c.tunnel.pullFilterRejection
+	tunnel := c.tunnel.Load()
+	tunnel.access.RLock()
+	defer tunnel.access.RUnlock()
+	return tunnel.pullFilterRejection
 }
 
 func (c *Client) CompressionPushRejection() string {
-	c.tunnel.access.RLock()
-	defer c.tunnel.access.RUnlock()
-	return c.tunnel.compressionPushRejection
+	tunnel := c.tunnel.Load()
+	tunnel.access.RLock()
+	defer tunnel.access.RUnlock()
+	return tunnel.compressionPushRejection
 }

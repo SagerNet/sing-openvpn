@@ -2,8 +2,8 @@ package openvpn
 
 import (
 	"bytes"
-	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-openvpn/proto"
@@ -12,18 +12,42 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+type tlsDataChannel struct {
+	packetConnection        proto.PacketConnection
+	dataTransportHeaderSize int
+	localOptionsString      string
+	hooks                   tlsPeerHooks
+	observers               tlsDataObservers
+	keys                    tlsDataKeys
+	dataWriteAccess         sync.Mutex
+
+	dataAccess     sync.Mutex
+	peerID         *uint32
+	messages       *dataChannelMessageSender
+	messagesClosed bool
+}
+
+type tlsDataObservers struct {
+	write         func(keyID uint8, packetID uint32, aeadBlockBytes int, accountedBytes int)
+	readCounter   func(keyID uint8, accountedBytes int)
+	readUsage     func(keyID uint8, packetID uint32, aeadBlockBytes int)
+	readActivity  func()
+	writeActivity func()
+	transferred   func(payloadBytes int)
+}
+
 type tlsPeerHooks struct {
+	authenticatedPacket      func() bool
 	outgoingDataPayloads     func(payloads [][]byte, codec dataCodec, packetHeaderSize int) [][][]byte
 	outgoingDataBuffers      func(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int) [][]*buf.Buffer
 	decodeIncomingFraming    func(payload *buf.Buffer) (*buf.Buffer, bool, error)
-	deliverIncomingPayloads  func(payloads [][]byte, codec dataCodec, packetHeaderSize int)
 	deliverIncomingBuffers   func(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int)
 	incomingPacketHeadroom   func() int
 	sessionTerminated        func(err error)
 	logDroppedIncomingPacket func(err error)
 }
 
-func (s *tlsPeerSession) currentPeerID() *uint32 {
+func (s *tlsDataChannel) currentPeerID() *uint32 {
 	s.dataAccess.Lock()
 	defer s.dataAccess.Unlock()
 	if s.peerID == nil {
@@ -33,7 +57,7 @@ func (s *tlsPeerSession) currentPeerID() *uint32 {
 	return &peerIDCopy
 }
 
-func (s *tlsPeerSession) setPeerID(peerID *uint32) {
+func (s *tlsDataChannel) setPeerID(peerID *uint32) {
 	s.dataAccess.Lock()
 	defer s.dataAccess.Unlock()
 	if peerID == nil {
@@ -44,56 +68,29 @@ func (s *tlsPeerSession) setPeerID(peerID *uint32) {
 	s.peerID = &peerIDCopy
 }
 
-func (s *tlsPeerSession) setDataObservers(
-	writeObserver dataWriteObserver,
-	readCounterObserver dataReadCounterObserver,
-	readUsageObserver dataReadUsageObserver,
-	readActivityObserver func(),
-	readBytesObserver func(payloadBytes int),
-	writeActivityObserver func(),
-	writeBytesObserver func(payloadBytes int),
-) {
+func (s *tlsDataChannel) dataChannelMessages() *dataChannelMessageSender {
 	s.dataAccess.Lock()
 	defer s.dataAccess.Unlock()
-	s.dataWriteObserver = writeObserver
-	s.dataReadCounterObserver = readCounterObserver
-	s.dataReadUsageObserver = readUsageObserver
-	s.readActivityObserver = readActivityObserver
-	s.readBytesObserver = readBytesObserver
-	s.writeActivityObserver = writeActivityObserver
-	s.writeBytesObserver = writeBytesObserver
+	if s.messagesClosed {
+		return nil
+	}
+	if s.messages == nil {
+		s.messages = startDataChannelMessageSender(s.WriteDataPacket)
+	}
+	return s.messages
 }
 
-func (s *tlsPeerSession) currentReadObservers() (
-	dataReadCounterObserver,
-	dataReadUsageObserver,
-	func(),
-	func(payloadBytes int),
-) {
+func (s *tlsDataChannel) stopMessages() {
 	s.dataAccess.Lock()
-	defer s.dataAccess.Unlock()
-	return s.dataReadCounterObserver, s.dataReadUsageObserver, s.readActivityObserver, s.readBytesObserver
-}
-
-func (s *tlsPeerSession) currentWriteObservers() (dataWriteObserver, func(), func(payloadBytes int)) {
-	s.dataAccess.Lock()
-	defer s.dataAccess.Unlock()
-	return s.dataWriteObserver, s.writeActivityObserver, s.writeBytesObserver
-}
-
-func (s *tlsPeerSession) setAuthenticatedDataPacketObserver(observer func() bool) {
-	s.dataAccess.Lock()
-	s.authenticatedDataPacketObserver = observer
+	s.messagesClosed = true
+	sender := s.messages
 	s.dataAccess.Unlock()
+	if sender != nil {
+		sender.shutdown()
+	}
 }
 
-func (s *tlsPeerSession) currentAuthenticatedDataPacketObserver() func() bool {
-	s.dataAccess.Lock()
-	defer s.dataAccess.Unlock()
-	return s.authenticatedDataPacketObserver
-}
-
-func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
+func (s *tlsDataChannel) handleIncomingDataPackets(packets []*proto.Packet) {
 	decodedPayloads := make([]*buf.Buffer, 0, len(packets))
 	var batchCodec dataCodec
 	var batchPacketHeaderSize int
@@ -108,7 +105,7 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 		if packet == nil {
 			continue
 		}
-		receiveCodec := s.selectReceiveCodec(packet.KeyID)
+		receiveCodec := s.keys.receiving(packet.KeyID)
 		if receiveCodec == nil {
 			continue
 		}
@@ -121,11 +118,7 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 			header := byte((uint8(packet.Opcode) << 3) | (packet.KeyID & 0x07))
 			aadPrefix = []byte{header, packet.PeerID[0], packet.PeerID[1], packet.PeerID[2]}
 		}
-		readCounterObserver, readUsageObserver, readActivityObserver, readBytesObserver := s.currentReadObservers()
-		accountedBytes := len(packet.Payload)
-		if readCounterObserver != nil {
-			readCounterObserver(packet.KeyID, accountedBytes)
-		}
+		s.observers.readCounter(packet.KeyID, len(packet.Payload))
 		packetID, decodedPayload, err := receiveCodec.DecodeBuffer(aadPrefix, packet.Payload, s.hooks.incomingPacketHeadroom())
 		if err != nil {
 			if s.hooks.logDroppedIncomingPacket != nil {
@@ -149,15 +142,13 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 			}
 			continue
 		}
-		if readUsageObserver != nil {
-			readUsageObserver(packet.KeyID, packetID, decodedPayload.Len())
-		}
-		if authenticatedObserver := s.currentAuthenticatedDataPacketObserver(); authenticatedObserver != nil && !authenticatedObserver() {
+		s.observers.readUsage(packet.KeyID, packetID, decodedPayload.Len())
+		if authenticatedObserver := s.hooks.authenticatedPacket; authenticatedObserver != nil && !authenticatedObserver() {
 			decodedPayload.Release()
 			continue
 		}
-		if readActivityObserver != nil {
-			readActivityObserver()
+		if s.observers.readActivity != nil {
+			s.observers.readActivity()
 		}
 		// Upstream process_incoming_link_part2 reassembles fragments and
 		// decompresses before is_ping_msg and is_occ_msg, and ping.c and occ.c
@@ -199,8 +190,8 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 			}
 			continue
 		}
-		if readBytesObserver != nil {
-			readBytesObserver(decodedPayload.Len())
+		if s.observers.transferred != nil {
+			s.observers.transferred(decodedPayload.Len())
 		}
 		if len(decodedPayloads) == 0 {
 			batchCodec = receiveCodec
@@ -211,143 +202,7 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 	flushDecodedPayloads()
 }
 
-type tlsReceiveCodec struct {
-	keyID    uint8
-	codec    dataCodec
-	expiry   time.Time
-	sequence uint64
-}
-
-type tlsSendKey struct {
-	codec              dataCodec
-	keyID              uint8
-	sessionManager     *proto.SessionManager
-	authDeferredExpire time.Time
-}
-
-// Upstream --tran-window defaults to 3600 seconds.
-const tlsTransitionWindow = 3600 * time.Second
-
-// Upstream KEY_SCAN_SIZE caps retained key_states.
-const tlsKeyScanSize = 3
-
-func (s *tlsPeerSession) installInitialDataCodec(codec dataCodec, keyID uint8) {
-	s.dataKeyAccess.Lock()
-	defer s.dataKeyAccess.Unlock()
-	s.sendKey = tlsSendKey{codec: codec, keyID: keyID, sessionManager: s.sessionManager}
-	s.receiveCodecs = []tlsReceiveCodec{{keyID: keyID, codec: codec}}
-}
-
-func (s *tlsPeerSession) installDataKeyState(state *tlsRenegotiationState, codec dataCodec, promote bool) {
-	s.dataKeyAccess.Lock()
-	defer s.dataKeyAccess.Unlock()
-	now := time.Now()
-	expiry := now.Add(tlsTransitionWindow)
-	var retained []tlsReceiveCodec
-	for _, entry := range s.receiveCodecs {
-		if entry.keyID == state.keyID {
-			continue
-		}
-		if promote && entry.keyID == s.sendKey.keyID {
-			entry.expiry = expiry
-		}
-		if !entry.expiry.IsZero() && !now.Before(entry.expiry) {
-			continue
-		}
-		retained = append(retained, entry)
-	}
-	newEntry := tlsReceiveCodec{keyID: state.keyID, codec: codec, sequence: state.sequence}
-	if !promote {
-		newEntry.expiry = expiry
-	}
-	retained = append(retained, newEntry)
-	sort.SliceStable(retained, func(i, j int) bool {
-		return retained[i].sequence < retained[j].sequence
-	})
-	if len(retained) > tlsKeyScanSize {
-		retained = retained[len(retained)-tlsKeyScanSize:]
-	}
-	s.receiveCodecs = retained
-	if promote {
-		s.lameDuckSendKey = s.sendKey
-		s.sendKey = tlsSendKey{
-			codec:              codec,
-			keyID:              state.keyID,
-			sessionManager:     state.sessionManager,
-			authDeferredExpire: state.authDeferredExpire,
-		}
-	}
-}
-
-func (s *tlsPeerSession) stageNegotiatedReceiveKey(keyID uint8, codec dataCodec) bool {
-	s.softResetAccess.Lock()
-	defer s.softResetAccess.Unlock()
-	state := s.renegotiations[keyID]
-	if state == nil || state.status != tlsRenegotiationNegotiating {
-		return false
-	}
-	s.installDataKeyState(state, codec, false)
-	return true
-}
-
-func (s *tlsPeerSession) discardDataKeyState(keyID uint8, sequence uint64) {
-	s.dataKeyAccess.Lock()
-	defer s.dataKeyAccess.Unlock()
-	retained := s.receiveCodecs[:0]
-	for _, entry := range s.receiveCodecs {
-		if entry.keyID == keyID && entry.sequence == sequence {
-			continue
-		}
-		retained = append(retained, entry)
-	}
-	s.receiveCodecs = retained
-}
-
-func (s *tlsPeerSession) currentPrimaryKey() (dataCodec, uint8) {
-	s.dataKeyAccess.Lock()
-	defer s.dataKeyAccess.Unlock()
-	return s.sendKey.codec, s.sendKey.keyID
-}
-
-// Upstream tls_select_encryption_key (ssl.c) prefers the newest key_state
-// past its auth_deferred_expire, as a server with deferred authentication
-// drops data on a key_state until it succeeds.
-func (s *tlsPeerSession) currentSendKeyState() (dataCodec, uint8, *proto.SessionManager) {
-	s.dataKeyAccess.Lock()
-	defer s.dataKeyAccess.Unlock()
-	sendKey := s.sendKey
-	if s.lameDuckSendKey.codec != nil {
-		now := time.Now()
-		if !now.Before(sendKey.authDeferredExpire) {
-			s.lameDuckSendKey = tlsSendKey{}
-		} else if !now.Before(s.lameDuckSendKey.authDeferredExpire) {
-			sendKey = s.lameDuckSendKey
-		}
-	}
-	return sendKey.codec, sendKey.keyID, sendKey.sessionManager
-}
-
-// Upstream lame_duck_must_die expires old key_states before tls_pre_decrypt.
-func (s *tlsPeerSession) selectReceiveCodec(keyID uint8) dataCodec {
-	s.dataKeyAccess.Lock()
-	defer s.dataKeyAccess.Unlock()
-	now := time.Now()
-	var selected dataCodec
-	var retained []tlsReceiveCodec
-	for _, entry := range s.receiveCodecs {
-		if !entry.expiry.IsZero() && !now.Before(entry.expiry) {
-			continue
-		}
-		retained = append(retained, entry)
-		if entry.keyID == keyID {
-			selected = entry.codec
-		}
-	}
-	s.receiveCodecs = retained
-	return selected
-}
-
-func (s *tlsPeerSession) WriteDataPacket(payload []byte) error {
+func (s *tlsDataChannel) WriteDataPacket(payload []byte) error {
 	return s.WriteDataPackets([][]byte{payload})
 }
 
@@ -358,7 +213,7 @@ type tlsOutgoingDataPacket struct {
 	accountedBytes int
 }
 
-func (s *tlsPeerSession) WriteDataPackets(payloads [][]byte) error {
+func (s *tlsDataChannel) WriteDataPackets(payloads [][]byte) error {
 	if len(payloads) == 0 {
 		return nil
 	}
@@ -367,7 +222,7 @@ func (s *tlsPeerSession) WriteDataPackets(payloads [][]byte) error {
 	return s.writeDataPacketsLocked(payloads)
 }
 
-func (s *tlsPeerSession) WriteDataPacketBuffers(payloads []*buf.Buffer) error {
+func (s *tlsDataChannel) WriteDataPacketBuffers(payloads []*buf.Buffer) error {
 	if len(payloads) == 0 {
 		return nil
 	}
@@ -381,7 +236,7 @@ func (s *tlsPeerSession) WriteDataPacketBuffers(payloads []*buf.Buffer) error {
 // carries it whenever the link takes it, so an attempt still queued when the
 // next tick arrives is left to that tick.  The link write it queues behind
 // belongs to another writer and carries no deadline of this one.
-func (s *tlsPeerSession) writeDataPacketWithinTick(payload []byte, tick time.Duration) {
+func (s *tlsDataChannel) writeDataPacketWithinTick(payload []byte, tick time.Duration) {
 	attempt := make(chan struct{})
 	go func() {
 		defer close(attempt)
@@ -398,19 +253,17 @@ func (s *tlsPeerSession) writeDataPacketWithinTick(payload []byte, tick time.Dur
 // process_incoming_tun (forward.c) reaches encrypt_sign only for a tun buffer
 // with len > 0, so an empty payload never becomes a wire packet and never
 // consumes an outgoing packet id.
-func (s *tlsPeerSession) writeDataPacketsLocked(payloads [][]byte) error {
+func (s *tlsDataChannel) writeDataPacketsLocked(payloads [][]byte) error {
 	payloads = common.Filter(payloads, func(payload []byte) bool {
 		return len(payload) > 0
 	})
 	if len(payloads) == 0 {
 		return nil
 	}
-	sendCodec, currentKeyID, sendSessionManager := s.currentSendKeyState()
+	key := s.keys.sending()
+	sendCodec, currentKeyID := key.codec, key.keyID
 	if sendCodec == nil {
 		return ErrDataChannelNotReady
-	}
-	if sendSessionManager == nil {
-		sendSessionManager = s.sessionManager
 	}
 	peerID := s.currentPeerID()
 	outgoingOpcode := proto.OpcodeDataV1
@@ -437,7 +290,7 @@ func (s *tlsPeerSession) writeDataPacketsLocked(payloads [][]byte) error {
 	if preparedPacketCount == 0 {
 		return nil
 	}
-	dataPacketIDs, err := sendSessionManager.NewDataPacketIDs(outgoingOpcode, preparedPacketCount)
+	dataPacketIDs, err := key.sessionManager.NewDataPacketIDs(outgoingOpcode, preparedPacketCount)
 	if err != nil {
 		return err
 	}
@@ -489,11 +342,8 @@ func (s *tlsPeerSession) writeDataPacketsLocked(payloads [][]byte) error {
 	for i, encodedPacket := range encodedPackets {
 		rawPackets[i] = encodedPacket.rawPayload
 	}
-	dataWriteObserver, writeActivityObserver, writeBytesObserver := s.currentWriteObservers()
-	if dataWriteObserver != nil {
-		for _, encodedPacket := range encodedPackets {
-			dataWriteObserver(currentKeyID, encodedPacket.packetID, encodedPacket.aeadBlockBytes, encodedPacket.accountedBytes)
-		}
+	for _, encodedPacket := range encodedPackets {
+		s.observers.write(currentKeyID, encodedPacket.packetID, encodedPacket.aeadBlockBytes, encodedPacket.accountedBytes)
 	}
 	writtenPackets, writeErr := s.packetConnection.WritePackets(rawPackets)
 	for i, payload := range payloads[:completedPayloads] {
@@ -503,11 +353,11 @@ func (s *tlsPeerSession) writeDataPacketsLocked(payloads [][]byte) error {
 		if lastEncodedPacket[i] >= writtenPackets {
 			break
 		}
-		if writeActivityObserver != nil {
-			writeActivityObserver()
+		if s.observers.writeActivity != nil {
+			s.observers.writeActivity()
 		}
-		if writeBytesObserver != nil && !bytes.Equal(payload, openVPNDataChannelPingPayload) {
-			writeBytesObserver(len(payload))
+		if s.observers.transferred != nil && !bytes.Equal(payload, openVPNDataChannelPingPayload) {
+			s.observers.transferred(len(payload))
 		}
 	}
 	if writeErr != nil {
@@ -523,7 +373,7 @@ type tlsOutgoingDataBuffer struct {
 	accountedBytes int
 }
 
-func (s *tlsPeerSession) writeDataPacketBuffersLocked(payloads []*buf.Buffer) error {
+func (s *tlsDataChannel) writeDataPacketBuffersLocked(payloads []*buf.Buffer) error {
 	retainedPayloads := payloads[:0]
 	for _, payload := range payloads {
 		if payload.IsEmpty() {
@@ -542,13 +392,11 @@ func (s *tlsPeerSession) writeDataPacketBuffersLocked(payloads []*buf.Buffer) er
 		payloadLengths[i] = payload.Len()
 		payloadPings[i] = bytes.Equal(payload.Bytes(), openVPNDataChannelPingPayload)
 	}
-	sendCodec, currentKeyID, sendSessionManager := s.currentSendKeyState()
+	key := s.keys.sending()
+	sendCodec, currentKeyID := key.codec, key.keyID
 	if sendCodec == nil {
 		buf.ReleaseMulti(payloads)
 		return ErrDataChannelNotReady
-	}
-	if sendSessionManager == nil {
-		sendSessionManager = s.sessionManager
 	}
 	peerID := s.currentPeerID()
 	outgoingOpcode := proto.OpcodeDataV1
@@ -575,7 +423,7 @@ func (s *tlsPeerSession) writeDataPacketBuffersLocked(payloads []*buf.Buffer) er
 	if preparedPacketCount == 0 {
 		return nil
 	}
-	dataPacketIDs, err := sendSessionManager.NewDataPacketIDs(outgoingOpcode, preparedPacketCount)
+	dataPacketIDs, err := key.sessionManager.NewDataPacketIDs(outgoingOpcode, preparedPacketCount)
 	if err != nil {
 		for _, outgoingPayloads := range preparedPayloads {
 			buf.ReleaseMulti(outgoingPayloads)
@@ -630,11 +478,8 @@ func (s *tlsPeerSession) writeDataPacketBuffersLocked(payloads []*buf.Buffer) er
 	for i, encodedPacket := range encodedPackets {
 		packetBuffers[i] = encodedPacket.buffer
 	}
-	dataWriteObserver, writeActivityObserver, writeBytesObserver := s.currentWriteObservers()
-	if dataWriteObserver != nil {
-		for _, encodedPacket := range encodedPackets {
-			dataWriteObserver(currentKeyID, encodedPacket.packetID, encodedPacket.aeadBlockBytes, encodedPacket.accountedBytes)
-		}
+	for _, encodedPacket := range encodedPackets {
+		s.observers.write(currentKeyID, encodedPacket.packetID, encodedPacket.aeadBlockBytes, encodedPacket.accountedBytes)
 	}
 	writtenPackets, writeErr := s.packetConnection.WritePacketBuffers(packetBuffers)
 	for i := range payloads {
@@ -644,17 +489,17 @@ func (s *tlsPeerSession) writeDataPacketBuffersLocked(payloads []*buf.Buffer) er
 		if lastEncodedPacket[i] >= writtenPackets {
 			break
 		}
-		if writeActivityObserver != nil {
-			writeActivityObserver()
+		if s.observers.writeActivity != nil {
+			s.observers.writeActivity()
 		}
-		if writeBytesObserver != nil && !payloadPings[i] {
-			writeBytesObserver(payloadLengths[i])
+		if s.observers.transferred != nil && !payloadPings[i] {
+			s.observers.transferred(payloadLengths[i])
 		}
 	}
 	return writeErr
 }
 
-func (s *tlsPeerSession) dataPacketHeaderSize(opcode proto.Opcode) int {
+func (s *tlsDataChannel) dataPacketHeaderSize(opcode proto.Opcode) int {
 	headerSize := s.dataTransportHeaderSize
 	if opcode == proto.OpcodeDataV2 {
 		return headerSize + 4

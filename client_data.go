@@ -2,15 +2,22 @@ package openvpn
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 
 	"github.com/sagernet/sing/common/buf"
 )
 
+type clientSessionData struct {
+	dataPlane             *clientDataPlane
+	framing               atomic.Pointer[dataChannelFraming]
+	incomingPacketDropLog droppedPacketLog
+	outgoingPacketDropLog droppedPacketLog
+}
+
 type clientDataPlane struct {
-	framing                    atomic.Pointer[dataChannelFraming]
-	incomingPacketDropLog      droppedPacketLog
-	outgoingPacketDropLog      droppedPacketLog
+	options                    ClientDataChannelOptions
+	incomingPacketHeadroom     func() int
 	allowCompressionPolicy     allowCompressionPolicy
 	compression                compressionSettings
 	incomingDataPackets        *dataPacketQueue[*buf.Buffer]
@@ -95,11 +102,43 @@ func (c *Client) DroppedIncomingDataPackets() uint64 {
 	return c.dataPlane.droppedIncomingDataPackets.Load()
 }
 
+func (c *clientSessionData) applyCompression(options pushedOptions) string {
+	if len(options.CompressionDirectives) == 0 {
+		return ""
+	}
+	// Upstream apply_push_options (options.c) replays every pushed compress
+	// and comp-lzo directive through add_option in wire order, on top of the
+	// compression state the local configuration already established.
+	pushedCompression := c.dataPlane.compression
+	rejectionParts := make([]string, 0, len(options.CompressionDirectives))
+	for _, directive := range options.CompressionDirectives {
+		rejectionPart := directive.Name
+		if directive.Value != "" {
+			rejectionPart += " " + directive.Value
+		}
+		rejectionParts = append(rejectionParts, rejectionPart)
+		err := pushedCompression.apply(directive)
+		if err != nil {
+			return strings.Join(rejectionParts, "; ")
+		}
+	}
+	// Upstream check_compression_settings_valid (comp.c) rejects the merged
+	// compression state whenever it is non-stub under --allow-compression no.
+	if c.dataPlane.allowCompressionPolicy == allowCompressionStubOnly && pushedCompression.nonStubEnabled() {
+		return strings.Join(rejectionParts, "; ")
+	}
+	if pushedCompression == c.dataPlane.compression {
+		return ""
+	}
+	c.framing.Store(newDataChannelFraming(pushedCompression, c.dataPlane.options.Fragment, c.dataPlane.allowCompressionPolicy))
+	return ""
+}
+
 // fragment_outgoing (fragment.c) reports the datagram it cannot frame through
 // D_FRAG_ERRORS and zeroes its buffer, which drops that datagram alone.
-func (c *Client) outgoingDataPayloadBatches(payloads [][]byte, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) [][][]byte {
-	dataFraming := c.dataPlane.framing.Load()
-	dataChannelOptions := c.options.DataChannel
+func (c *clientSessionData) outgoingDataPayloadBatches(payloads [][]byte, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) [][][]byte {
+	dataFraming := c.framing.Load()
+	dataChannelOptions := c.dataPlane.options
 	clamp := calculateMSSClamp(
 		dataChannelOptions.MSSFix,
 		dataChannelOptions.MSSFixMode,
@@ -122,7 +161,7 @@ func (c *Client) outgoingDataPayloadBatches(payloads [][]byte, codec dataCodec, 
 	for i, payload := range payloads {
 		outgoingPayloads, encodeErr := dataFraming.Encode(clamp.Apply(payload), fragmentSize)
 		if encodeErr != nil {
-			c.dataPlane.outgoingPacketDropLog.Log(encodeErr)
+			c.outgoingPacketDropLog.Log(encodeErr)
 			continue
 		}
 		outgoingPayloadBatches[i] = outgoingPayloads
@@ -130,9 +169,9 @@ func (c *Client) outgoingDataPayloadBatches(payloads [][]byte, codec dataCodec, 
 	return outgoingPayloadBatches
 }
 
-func (c *Client) outgoingDataBufferBatches(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) [][]*buf.Buffer {
-	dataFraming := c.dataPlane.framing.Load()
-	dataChannelOptions := c.options.DataChannel
+func (c *clientSessionData) outgoingDataBufferBatches(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) [][]*buf.Buffer {
+	dataFraming := c.framing.Load()
+	dataChannelOptions := c.dataPlane.options
 	clamp := calculateMSSClamp(
 		dataChannelOptions.MSSFix,
 		dataChannelOptions.MSSFixMode,
@@ -158,7 +197,7 @@ func (c *Client) outgoingDataBufferBatches(payloads []*buf.Buffer, codec dataCod
 		headroom := payload.Start()
 		payload.Release()
 		if encodeErr != nil {
-			c.dataPlane.outgoingPacketDropLog.Log(encodeErr)
+			c.outgoingPacketDropLog.Log(encodeErr)
 			continue
 		}
 		outgoingPayloadBuffers := make([]*buf.Buffer, len(outgoingPayloads))
@@ -192,16 +231,16 @@ func calculateDataPayloadBudget(packetSize int, codec dataCodec, packetHeaderSiz
 	return minimumPayloadSize
 }
 
-func (c *Client) decodeIncomingDataFraming(payload []byte) ([]byte, bool, error) {
-	dataFraming := c.dataPlane.framing.Load()
+func (c *clientSessionData) decodeIncomingDataFraming(payload []byte) ([]byte, bool, error) {
+	dataFraming := c.framing.Load()
 	if dataFraming == nil {
 		return payload, true, nil
 	}
 	return dataFraming.Decode(payload)
 }
 
-func (c *Client) decodeIncomingDataFramingBuffer(payload *buf.Buffer) (*buf.Buffer, bool, error) {
-	dataFraming := c.dataPlane.framing.Load()
+func (c *clientSessionData) decodeIncomingDataFramingBuffer(payload *buf.Buffer) (*buf.Buffer, bool, error) {
+	dataFraming := c.framing.Load()
 	if dataFraming == nil {
 		return payload, true, nil
 	}
@@ -210,18 +249,18 @@ func (c *Client) decodeIncomingDataFramingBuffer(payload *buf.Buffer) (*buf.Buff
 	if err != nil || !complete {
 		return nil, complete, err
 	}
-	return newDataPacketBuffer(c.options.IncomingPacketHeadroom(), decodedBytes), true, nil
+	return newDataPacketBuffer(c.dataPlane.incomingPacketHeadroom(), decodedBytes), true, nil
 }
 
-func (c *Client) handleIncomingDataPayloads(payloads [][]byte, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) {
+func (c *clientSessionData) handleIncomingDataPayloads(payloads [][]byte, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) {
 	if len(payloads) == 0 {
 		return
 	}
-	dataChannelOptions := c.options.DataChannel
+	dataChannelOptions := c.dataPlane.options
 	clamp := calculateMSSClamp(
 		dataChannelOptions.MSSFix,
 		dataChannelOptions.MSSFixMode,
-		c.dataPlane.framing.Load(),
+		c.framing.Load(),
 		codec,
 		packetHeaderSize,
 		outerTransportOverhead,
@@ -233,15 +272,15 @@ func (c *Client) handleIncomingDataPayloads(payloads [][]byte, codec dataCodec, 
 	c.pushIncomingDataPackets(clampedPayloads)
 }
 
-func (c *Client) handleIncomingDataBuffers(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) {
+func (c *clientSessionData) handleIncomingDataBuffers(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) {
 	if len(payloads) == 0 {
 		return
 	}
-	dataChannelOptions := c.options.DataChannel
+	dataChannelOptions := c.dataPlane.options
 	clamp := calculateMSSClamp(
 		dataChannelOptions.MSSFix,
 		dataChannelOptions.MSSFixMode,
-		c.dataPlane.framing.Load(),
+		c.framing.Load(),
 		codec,
 		packetHeaderSize,
 		outerTransportOverhead,
@@ -262,7 +301,7 @@ func newDataPacketBuffer(headroom int, packet []byte) *buf.Buffer {
 	return packetBuffer
 }
 
-func (c *Client) pushIncomingDataPackets(packets [][]byte) {
+func (c *clientSessionData) pushIncomingDataPackets(packets [][]byte) {
 	if len(packets) == 0 {
 		return
 	}
@@ -271,17 +310,12 @@ func (c *Client) pushIncomingDataPackets(packets [][]byte) {
 		if len(packet) == 0 {
 			continue
 		}
-		packetBuffers = append(packetBuffers, newDataPacketBuffer(c.options.IncomingPacketHeadroom(), packet))
+		packetBuffers = append(packetBuffers, newDataPacketBuffer(c.dataPlane.incomingPacketHeadroom(), packet))
 	}
-	dropped := c.dataPlane.incomingDataPackets.PushBatch(packetBuffers, func(packetBuffer *buf.Buffer) {
-		packetBuffer.Release()
-	})
-	if dropped > 0 {
-		c.dataPlane.droppedIncomingDataPackets.Add(dropped)
-	}
+	c.pushIncomingDataBuffers(packetBuffers)
 }
 
-func (c *Client) pushIncomingDataBuffers(packetBuffers []*buf.Buffer) {
+func (c *clientSessionData) pushIncomingDataBuffers(packetBuffers []*buf.Buffer) {
 	if len(packetBuffers) == 0 {
 		return
 	}

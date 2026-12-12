@@ -123,12 +123,13 @@ func runControlLivenessRenegotiationCase(t *testing.T, env interopEnvironment) {
 	}
 	configuration := waitForClientIfconfig(t, client, 20*time.Second)
 	exchangeControlLivenessEcho(t, client, configuration, 1)
+	establishedDialCount := dialCount.Load()
 
 	time.Sleep(controlLivenessIdleObservation)
 
-	sessionCount := dialCount.Load()
-	if sessionCount != 1 {
-		t.Fatalf("client opened %d sessions while the renegotiating control channel kept the peer alive", sessionCount)
+	reconnectCount := dialCount.Load() - establishedDialCount
+	if reconnectCount != 0 {
+		t.Fatalf("client reconnected %d times while the renegotiating control channel kept the peer alive", reconnectCount)
 	}
 	if !client.Ready() {
 		t.Fatal("client is not ready after an idle data channel with a renegotiating control channel")

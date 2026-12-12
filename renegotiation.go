@@ -2,10 +2,8 @@ package openvpn
 
 import (
 	"cmp"
-	"crypto/tls"
 	"net"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -13,13 +11,31 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+type tlsRenegotiator struct {
+	root      *tlsControlChannel
+	stream    *tlsPrimaryControlStream
+	keys      *tlsDataKeys
+	schedule  tlsRekeySchedule
+	negotiate func(channel *tlsControlChannel, mustNegotiate time.Time) (dataCodec, error)
+	onFailure func(error)
+	// Upstream key_state_init (ssl.c) stamps every key_state with
+	// must_negotiate = now + session->opt->handshake_window.
+	handshakeWindow    time.Duration
+	authDeferredWindow time.Duration
+
+	access           sync.Mutex
+	closed           bool
+	states           map[uint8]*tlsRenegotiationState
+	sequence         uint64
+	promotedSequence uint64
+}
+
 type tlsRenegotiationStatus uint8
 
 const (
 	tlsRenegotiationNegotiating tlsRenegotiationStatus = iota
 	tlsRenegotiationActive
 	tlsRenegotiationLameDuck
-	tlsRenegotiationFailed
 )
 
 type tlsRenegotiationState struct {
@@ -27,41 +43,49 @@ type tlsRenegotiationState struct {
 	sequence           uint64
 	mustNegotiate      time.Time
 	authDeferredExpire time.Time
-	sessionManager     *proto.SessionManager
 	channel            *tlsControlChannel
 	done               chan struct{}
 	finishOnce         sync.Once
 
 	status      tlsRenegotiationStatus
-	resultErr   error
 	expiresAt   time.Time
 	expiryTimer *time.Timer
 }
 
 // Upstream should_trigger_renegotiation calls key_state_soft_reset and
 // keeps the old key serving inbound as a lame duck.
-func (s *tlsPeerSession) triggerSoftReset() error {
-	if s.roleCallbacks.renegotiate == nil {
-		return E.New("tls mode: renegotiation not supported for role")
+func (s *tlsRenegotiator) triggerSoftReset() {
+	if s.keys.current().codec == nil {
+		return
 	}
-	if primaryCodec, _ := s.currentPrimaryKey(); primaryCodec == nil {
-		return ErrDataChannelNotReady
-	}
-
 	state, created, err := s.beginLocalSoftReset()
 	if err != nil {
-		return err
+		return
 	}
 	if created {
 		s.runSoftResetState(state)
 	}
 	<-state.done
-	return state.resultErr
+}
+
+// Upstream tls_pre_decrypt keeps every live key_state addressable by key_id.
+func (s *tlsRenegotiator) routeControlPacket(packet *proto.Packet) bool {
+	if packet.KeyID == 0 {
+		return false
+	}
+	s.access.Lock()
+	state := s.states[packet.KeyID]
+	s.access.Unlock()
+	if state == nil {
+		return false
+	}
+	state.channel.processIncomingControlPacket(packet)
+	return true
 }
 
 // Upstream process_incoming_link_part2 handles P_CONTROL_SOFT_RESET_V1
 // by rekeying in place on the requested key_id.
-func (s *tlsPeerSession) handleIncomingSoftResetPacket(packet *proto.Packet) {
+func (s *tlsRenegotiator) handleIncomingSoftResetPacket(packet *proto.Packet) {
 	state, created, err := s.beginSoftReset(packet.KeyID)
 	if err != nil {
 		return
@@ -72,89 +96,70 @@ func (s *tlsPeerSession) handleIncomingSoftResetPacket(packet *proto.Packet) {
 	}
 }
 
-func (s *tlsPeerSession) beginLocalSoftReset() (*tlsRenegotiationState, bool, error) {
-	s.softResetAccess.Lock()
+func (s *tlsRenegotiator) beginLocalSoftReset() (*tlsRenegotiationState, bool, error) {
+	s.access.Lock()
 	var newest *tlsRenegotiationState
-	for _, state := range s.renegotiations {
+	for _, state := range s.states {
 		if state.status == tlsRenegotiationNegotiating && (newest == nil || state.sequence > newest.sequence) {
 			newest = state
 		}
 	}
-	s.softResetAccess.Unlock()
+	s.access.Unlock()
 	if newest != nil {
 		return newest, false, nil
 	}
 
-	_, primaryKeyID := s.currentPrimaryKey()
+	primaryKeyID := s.keys.current().keyID
 	return s.beginSoftReset(proto.NextKeyID(primaryKeyID))
 }
 
-func (s *tlsPeerSession) beginSoftReset(keyID uint8) (*tlsRenegotiationState, bool, error) {
+func (s *tlsRenegotiator) beginSoftReset(keyID uint8) (*tlsRenegotiationState, bool, error) {
 	if keyID == 0 || keyID > proto.KeyIDMaxValue {
 		return nil, false, E.New("tls mode: invalid soft-reset key-id: ", keyID)
 	}
-	if s.controlChannel == nil || s.sessionManager == nil || s.packetConnection == nil {
-		return nil, false, net.ErrClosed
-	}
-
-	s.softResetAccess.Lock()
-	if s.renegotiationsClosed {
-		s.softResetAccess.Unlock()
+	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
 		return nil, false, net.ErrClosed
 	}
 	var replacedChannel *tlsControlChannel
-	if s.renegotiations == nil {
-		s.renegotiations = make(map[uint8]*tlsRenegotiationState)
-	}
-	if existing := s.renegotiations[keyID]; existing != nil {
-		_, primaryKeyID := s.currentPrimaryKey()
+	if existing := s.states[keyID]; existing != nil {
+		primaryKeyID := s.keys.current().keyID
 		if existing.status == tlsRenegotiationNegotiating || primaryKeyID == keyID {
-			s.softResetAccess.Unlock()
+			s.access.Unlock()
 			return existing, false, nil
 		}
 		// Upstream P_KEY_ID_MASK cycles renegotiated key ids through 1..7.
 		s.removeRenegotiationLocked(existing)
-		if existing.expiryTimer != nil {
-			existing.expiryTimer.Stop()
-		}
 		replacedChannel = existing.channel
 	}
 
-	s.renegotiationSequence++
-	stateManager := s.sessionManager.NewRenegotiationSessionManager(keyID)
+	s.sequence++
+	stateManager := s.root.sessionManager.NewRenegotiationSessionManager(keyID)
 	now := time.Now()
 	state := &tlsRenegotiationState{
 		keyID:              keyID,
-		sequence:           s.renegotiationSequence,
+		sequence:           s.sequence,
 		mustNegotiate:      now.Add(s.handshakeWindow),
 		authDeferredExpire: now.Add(s.authDeferredWindow),
-		sessionManager:     stateManager,
 		done:               make(chan struct{}),
 		status:             tlsRenegotiationNegotiating,
 	}
 	state.channel = newTLSControlChannel(
-		s.packetConnection,
+		s.root.packetConnection,
 		stateManager,
-		s.protection,
+		s.root.protection,
 		nil,
-		nil,
+		s.root.activity,
 	)
-	err := s.controlChannel.registerRenegotiationChannel(keyID, state.channel)
-	if err == nil {
-		s.renegotiations[keyID] = state
-		s.dataKeyAccess.Lock()
-		s.lameDuckSendKey = tlsSendKey{}
-		s.dataKeyAccess.Unlock()
-		s.controlStream.beginHandover(state.sequence)
-		state.channel.loopWaitGroup.Add(1)
-		go state.channel.runSender()
-	}
-	s.softResetAccess.Unlock()
+	s.states[keyID] = state
+	s.keys.beginHandover()
+	s.stream.beginHandover(state.sequence)
+	state.channel.loopWaitGroup.Add(1)
+	go state.channel.runSender()
+	s.access.Unlock()
 	if replacedChannel != nil {
 		_ = replacedChannel.Close()
-	}
-	if err != nil {
-		return nil, false, err
 	}
 	return state, true, nil
 }
@@ -163,50 +168,37 @@ func (s *tlsPeerSession) beginSoftReset(keyID uint8) (*tlsRenegotiationState, bo
 // whichever side sent the first P_CONTROL_SOFT_RESET_V1, and its
 // reliable_get_entry_sequenced hands none of our packets on that key_state to
 // TLS before our packet ID 0.
-func (s *tlsPeerSession) runSoftResetState(state *tlsRenegotiationState) {
+func (s *tlsRenegotiator) runSoftResetState(state *tlsRenegotiationState) {
 	var newCodec dataCodec
 	err := state.channel.sendInitialSoftReset()
 	if err == nil {
-		newCodec, err = s.roleCallbacks.renegotiate(s, state.channel, state.mustNegotiate)
+		newCodec, err = s.negotiate(state.channel, state.mustNegotiate)
 	}
 	s.finishSoftReset(state, newCodec, err)
 	if err != nil {
-		go s.roleCallbacks.onRenegotiationFailed(s, err)
+		go s.onFailure(err)
 	}
 }
 
-func (s *tlsPeerSession) finishSoftReset(state *tlsRenegotiationState, codec dataCodec, err error) {
+func (s *tlsRenegotiator) finishSoftReset(state *tlsRenegotiationState, codec dataCodec, err error) {
 	if err == nil && codec == nil {
 		err = E.New("tls mode: renegotiation completed without a data codec")
 	}
 	state.finishOnce.Do(func() {
 		var channelsToClose []*tlsControlChannel
-		promoted := false
 
-		s.softResetAccess.Lock()
-		current := s.renegotiations[state.keyID]
+		s.access.Lock()
+		current := s.states[state.keyID]
 		if err != nil || current != state {
-			s.discardDataKeyState(state.keyID, state.sequence)
-			s.controlStream.abortHandover(state.sequence)
-			if err == nil {
-				err = net.ErrClosed
-			}
-			state.status = tlsRenegotiationFailed
-			state.resultErr = err
-			if current == state {
-				s.removeRenegotiationLocked(state)
-			}
+			s.stream.abortHandover(state.sequence)
+			s.removeRenegotiationLocked(state)
 			channelsToClose = append(channelsToClose, state.channel)
 		} else {
-			promoted = s.promoteKeyStateLocked(state, codec)
-			state.resultErr = nil
+			s.promoteKeyStateLocked(state, codec)
 			channelsToClose = append(channelsToClose, s.pruneRenegotiationsLocked(time.Now())...)
 		}
-		s.softResetAccess.Unlock()
+		s.access.Unlock()
 
-		if promoted && s.roleCallbacks.onRenegotiated != nil {
-			s.roleCallbacks.onRenegotiated(s, state.keyID)
-		}
 		close(state.done)
 		for _, channel := range channelsToClose {
 			_ = channel.Close()
@@ -222,36 +214,48 @@ func authDeferredExpireWindow(handshakeWindow time.Duration, renegotiationInterv
 	return handshakeWindow
 }
 
-func (s *tlsPeerSession) makeLameDuckLocked(state *tlsRenegotiationState, now time.Time) {
+func (s *tlsRenegotiator) makeLameDuckLocked(state *tlsRenegotiationState, now time.Time) {
 	state.status = tlsRenegotiationLameDuck
 	state.expiresAt = now.Add(tlsTransitionWindow)
 	s.armKeyStateExpiryLocked(state)
 }
 
-func (s *tlsPeerSession) promoteKeyStateLocked(state *tlsRenegotiationState, codec dataCodec) bool {
-	if state.sequence <= s.promotedKeyStateSequence {
-		state.status = tlsRenegotiationLameDuck
-		state.expiresAt = time.Now().Add(tlsTransitionWindow)
-		s.installDataKeyState(state, codec, false)
-		s.armKeyStateExpiryLocked(state)
-		s.controlStream.abortHandover(state.sequence)
-		return false
+func (s *tlsRenegotiator) stageReceiveKey(channel *tlsControlChannel, codec dataCodec) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	state := s.states[channel.sessionManager.CurrentKeyID()]
+	if state != nil && state.channel == channel && state.status == tlsRenegotiationNegotiating {
+		s.keys.stage(state.keyID, state.sequence, codec)
+	}
+}
+
+func (s *tlsRenegotiator) promoteKeyStateLocked(state *tlsRenegotiationState, codec dataCodec) {
+	if state.sequence <= s.promotedSequence {
+		s.makeLameDuckLocked(state, time.Now())
+		s.keys.stage(state.keyID, state.sequence, codec)
+		s.stream.abortHandover(state.sequence)
+		return
 	}
 	now := time.Now()
-	for _, oldState := range s.renegotiations {
+	for _, oldState := range s.states {
 		if oldState == state || oldState.status != tlsRenegotiationActive {
 			continue
 		}
 		s.makeLameDuckLocked(oldState, now)
 	}
-	s.promotedKeyStateSequence = state.sequence
+	s.promotedSequence = state.sequence
 	state.status = tlsRenegotiationActive
-	s.installDataKeyState(state, codec, true)
-	s.controlStream.install(state.channel, state.sequence)
-	return true
+	s.keys.activate(tlsSendKey{
+		keyID:              state.keyID,
+		codec:              codec,
+		sessionManager:     state.channel.sessionManager,
+		authDeferredExpire: state.authDeferredExpire,
+	}, state.sequence)
+	s.stream.install(state.channel, state.sequence)
+	s.schedule.activate(state.keyID)
 }
 
-func (s *tlsPeerSession) armKeyStateExpiryLocked(state *tlsRenegotiationState) {
+func (s *tlsRenegotiator) armKeyStateExpiryLocked(state *tlsRenegotiationState) {
 	if state.expiryTimer != nil {
 		state.expiryTimer.Stop()
 	}
@@ -261,25 +265,25 @@ func (s *tlsPeerSession) armKeyStateExpiryLocked(state *tlsRenegotiationState) {
 	})
 }
 
-func (s *tlsPeerSession) expireKeyState(state *tlsRenegotiationState) {
-	s.softResetAccess.Lock()
-	if s.renegotiations[state.keyID] != state {
-		s.softResetAccess.Unlock()
+func (s *tlsRenegotiator) expireKeyState(state *tlsRenegotiationState) {
+	s.access.Lock()
+	if s.states[state.keyID] != state {
+		s.access.Unlock()
 		return
 	}
 	if state.status != tlsRenegotiationLameDuck || time.Now().Before(state.expiresAt) {
-		s.softResetAccess.Unlock()
+		s.access.Unlock()
 		return
 	}
 	s.removeRenegotiationLocked(state)
-	s.softResetAccess.Unlock()
+	s.access.Unlock()
 	_ = state.channel.Close()
 }
 
-func (s *tlsPeerSession) pruneRenegotiationsLocked(now time.Time) []*tlsControlChannel {
+func (s *tlsRenegotiator) pruneRenegotiationsLocked(now time.Time) []*tlsControlChannel {
 	var completed []*tlsRenegotiationState
 	var channelsToClose []*tlsControlChannel
-	for _, state := range s.renegotiations {
+	for _, state := range s.states {
 		retiring := state.status == tlsRenegotiationLameDuck
 		if retiring && !now.Before(state.expiresAt) {
 			s.removeRenegotiationLocked(state)
@@ -302,32 +306,43 @@ func (s *tlsPeerSession) pruneRenegotiationsLocked(now time.Time) []*tlsControlC
 	return channelsToClose
 }
 
-func (s *tlsPeerSession) removeRenegotiationLocked(state *tlsRenegotiationState) {
-	if s.renegotiations[state.keyID] != state {
+func (s *tlsRenegotiator) removeRenegotiationLocked(state *tlsRenegotiationState) {
+	if s.states[state.keyID] != state {
 		return
 	}
-	delete(s.renegotiations, state.keyID)
-	s.controlChannel.unregisterRenegotiationChannel(state.keyID, state.channel)
-	s.discardDataKeyState(state.keyID, state.sequence)
+	delete(s.states, state.keyID)
+	s.keys.discard(state.keyID, state.sequence)
 	if state.expiryTimer != nil {
 		state.expiryTimer.Stop()
 	}
 }
 
-func (s *tlsPeerSession) failAllRenegotiations(err error) {
-	s.softResetAccess.Lock()
-	s.renegotiationsClosed = true
-	states := make([]*tlsRenegotiationState, 0, len(s.renegotiations))
-	for _, state := range s.renegotiations {
+func (s *tlsRenegotiator) stop() {
+	s.access.Lock()
+	s.closed = true
+	s.access.Unlock()
+}
+
+func (s *tlsRenegotiator) shutdownChannels() {
+	s.access.Lock()
+	s.closed = true
+	for _, state := range s.states {
+		state.channel.shutdown()
+	}
+	s.access.Unlock()
+}
+
+func (s *tlsRenegotiator) close() {
+	s.access.Lock()
+	states := make([]*tlsRenegotiationState, 0, len(s.states))
+	for _, state := range s.states {
 		s.removeRenegotiationLocked(state)
-		s.controlStream.abortHandover(state.sequence)
+		s.stream.abortHandover(state.sequence)
 		states = append(states, state)
 	}
-	s.softResetAccess.Unlock()
+	s.access.Unlock()
 	for _, state := range states {
 		state.finishOnce.Do(func() {
-			state.status = tlsRenegotiationFailed
-			state.resultErr = err
 			close(state.done)
 		})
 		_ = state.channel.Close()
@@ -336,186 +351,13 @@ func (s *tlsPeerSession) failAllRenegotiations(err error) {
 
 // Upstream process_incoming_link_part2 honors soft reset only after keys
 // are generated.
-func (s *tlsPeerSession) handleIncomingSoftReset(packet *proto.Packet) {
+func (s *tlsRenegotiator) handleIncomingSoftReset(packet *proto.Packet) {
 	if packet == nil {
 		return
 	}
-	primaryCodec, _ := s.currentPrimaryKey()
-	if primaryCodec == nil {
+	if s.keys.current().codec == nil {
 		return
 	}
 	packetCopy := *packet
 	go s.handleIncomingSoftResetPacket(&packetCopy)
-}
-
-// Upstream generate_key_expansion uses EKM when negotiated, otherwise
-// the OpenVPN TLS 1.0 PRF over key sources and session IDs.
-func deriveRenegotiatedKeyMaterial(
-	tlsConnection *tls.Conn,
-	useKeyMaterialExport bool,
-	clientKeySource tlsKeyMethodKeySource,
-	serverKeySource tlsKeyMethodKeySource,
-	localSessionID proto.SessionID,
-	remoteSessionID proto.SessionID,
-	server bool,
-) ([]byte, error) {
-	if useKeyMaterialExport {
-		connectionState := tlsConnection.ConnectionState()
-		return connectionState.ExportKeyingMaterial("EXPORTER-OpenVPN-datakeys", nil, tlsPRFKeyMaterialLength)
-	}
-	if len(clientKeySource.PreMaster) != 48 ||
-		len(clientKeySource.Random1) != 32 || len(clientKeySource.Random2) != 32 ||
-		len(serverKeySource.Random1) != 32 || len(serverKeySource.Random2) != 32 {
-		return nil, E.New("tls mode: incomplete key source material for renegotiation")
-	}
-	clientSessionID := localSessionID
-	serverSessionID := remoteSessionID
-	if server {
-		clientSessionID = remoteSessionID
-		serverSessionID = localSessionID
-	}
-	return deriveTLSKeyMaterialPRF(
-		clientKeySource.PreMaster,
-		clientKeySource.Random1,
-		serverKeySource.Random1,
-		clientKeySource.Random2,
-		serverKeySource.Random2,
-		clientSessionID,
-		serverSessionID,
-	), nil
-}
-
-// Upstream PACKET_ID_WRAP_TRIGGER (packet_id.h).
-const packetIDWrapTrigger uint32 = 0xFF000000
-
-// Upstream tls_limit_reneg_bytes (ssl.c) caps SWEET32 ciphers at 64 MiB.
-const sweet32CipherRenegotiationBytesClamp uint64 = 64 * 1024 * 1024
-
-// Upstream cipher_kt_insecure (crypto_openssl.c) flags these ciphers.
-var sweet32VulnerableCipherNames = map[string]struct{}{
-	"BF-CBC":       {},
-	"BF-CFB":       {},
-	"BF-OFB":       {},
-	"CAST5-CBC":    {},
-	"CAST5-CFB":    {},
-	"CAST5-OFB":    {},
-	"DES-CBC":      {},
-	"DES-CFB":      {},
-	"DES-OFB":      {},
-	"DES-EDE-CBC":  {},
-	"DES-EDE-CFB":  {},
-	"DES-EDE-OFB":  {},
-	"DES-EDE3-CBC": {},
-	"DES-EDE3-CFB": {},
-	"DES-EDE3-OFB": {},
-	"RC2-CBC":      {},
-	"RC2-40-CBC":   {},
-	"RC2-64-CBC":   {},
-}
-
-// Upstream init_options (options.c) defaults reneg-sec to 3600.
-const defaultRenegotiationInterval time.Duration = time.Hour
-
-type dataRenegotiationBudget struct {
-	bytesLimit         uint64
-	packetsLimit       uint64
-	aeadUsageLimit     uint64
-	activeKeyID        uint8
-	bytesTransferred   uint64
-	packetsTransferred uint64
-	sendUsage          dataRenegotiationDirectionUsage
-	receiveUsage       dataRenegotiationDirectionUsage
-}
-
-type dataRenegotiationDirectionUsage struct {
-	highestPacketID uint32
-	plaintextBlocks uint64
-}
-
-type dataRenegotiationDirection uint8
-
-const (
-	dataRenegotiationDirectionSend dataRenegotiationDirection = iota
-	dataRenegotiationDirectionReceive
-)
-
-const aesGCMUsageLimit = (((uint64(1) << 36) - 1) / 8) * 7
-
-func newDataRenegotiationBudget(
-	cipherName string,
-	configuredBytes uint64,
-	configuredPackets uint64,
-	activeKeyID uint8,
-) dataRenegotiationBudget {
-	normalizedCipherName := strings.ToUpper(strings.TrimSpace(cipherName))
-	bytesLimit := configuredBytes
-	// Upstream tls_limit_reneg_bytes (ssl.c) only applies the SWEET32 clamp
-	// when reneg-bytes is unset.
-	_, sweet32Vulnerable := sweet32VulnerableCipherNames[normalizedCipherName]
-	if bytesLimit == 0 && sweet32Vulnerable {
-		bytesLimit = sweet32CipherRenegotiationBytesClamp
-	}
-	budget := dataRenegotiationBudget{
-		bytesLimit:   bytesLimit,
-		packetsLimit: configuredPackets,
-		activeKeyID:  activeKeyID,
-	}
-	switch normalizedCipherName {
-	case "AES-128-GCM", "AES-192-GCM", "AES-256-GCM":
-		budget.aeadUsageLimit = aesGCMUsageLimit
-	}
-	return budget
-}
-
-func (b *dataRenegotiationBudget) consumeTransfer(keyID uint8, accountedBytes int) error {
-	if keyID != b.activeKeyID {
-		return nil
-	}
-	if accountedBytes > 0 {
-		b.bytesTransferred += uint64(accountedBytes)
-	}
-	b.packetsTransferred++
-	if b.bytesLimit > 0 && b.bytesTransferred >= b.bytesLimit {
-		return ErrRenegotiationRequired
-	}
-	if b.packetsLimit > 0 && b.packetsTransferred >= b.packetsLimit {
-		return ErrRenegotiationRequired
-	}
-	return nil
-}
-
-func (b *dataRenegotiationBudget) consumeUsage(
-	keyID uint8,
-	direction dataRenegotiationDirection,
-	packetID uint32,
-	aeadBlockBytes int,
-) error {
-	if keyID != b.activeKeyID {
-		return nil
-	}
-	usage := &b.sendUsage
-	if direction == dataRenegotiationDirectionReceive {
-		usage = &b.receiveUsage
-	}
-	if packetID > usage.highestPacketID {
-		usage.highestPacketID = packetID
-	}
-	if aeadBlockBytes > 0 {
-		usage.plaintextBlocks += (uint64(aeadBlockBytes) + 15) / 16
-	}
-	if direction == dataRenegotiationDirectionSend && packetID >= packetIDWrapTrigger {
-		return ErrRenegotiationRequired
-	}
-	if b.aeadUsageLimit > 0 && usage.plaintextBlocks+uint64(usage.highestPacketID) > b.aeadUsageLimit {
-		return ErrRenegotiationRequired
-	}
-	return nil
-}
-
-func (b *dataRenegotiationBudget) reset(activeKeyID uint8) {
-	b.activeKeyID = activeKeyID
-	b.bytesTransferred = 0
-	b.packetsTransferred = 0
-	b.sendUsage = dataRenegotiationDirectionUsage{}
-	b.receiveUsage = dataRenegotiationDirectionUsage{}
 }
