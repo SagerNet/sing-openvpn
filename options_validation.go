@@ -257,6 +257,9 @@ func isLowerHex(value string) bool {
 func validateImplementedServerOptions(options ServerOptions) error {
 	dataChannelOptions := options.DataChannel
 	tlsOptions := options.TLS
+	if len(options.Tunnel.UserAddressPools) > 0 && options.Authentication.Authenticator == nil {
+		return E.New("user address pools require username/password authentication")
+	}
 	if options.KeyDirection < -1 || options.KeyDirection > 1 {
 		return E.New("ServerOptions.KeyDirection must be -1, 0, or 1")
 	}

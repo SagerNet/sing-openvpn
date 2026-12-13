@@ -2,10 +2,13 @@ package openvpn
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"go4.org/netipx"
 )
 
 const (
@@ -20,7 +23,13 @@ type ipv4PoolLease struct {
 	Peer   netip.Addr
 }
 
+type poolKey struct {
+	username string
+	ipv4     bool
+}
+
 type ipPool struct {
+	ranges       map[poolKey][]netipx.IPRange
 	access       sync.Mutex
 	ipv4Prefix   netip.Prefix
 	ipv4Topology string
@@ -188,52 +197,94 @@ func (p *ipPool) IPv6Prefix() netip.Prefix {
 	return p.ipv6Prefix
 }
 
-func (p *ipPool) AllocateIPv4() (ipv4PoolLease, error) {
-	return p.AllocateIPv4ForIdentity("")
-}
-
-func (p *ipPool) AllocateIPv4ForIdentity(identity string) (ipv4PoolLease, error) {
-	if !p.HasIPv4() {
-		return ipv4PoolLease{}, E.New("ipv4 pool not configured")
-	}
-	p.access.Lock()
-	defer p.access.Unlock()
-	if identity != "" {
-		if previous, found := p.findAvailableIPv4Lease(identity, true); found {
-			p.commitIPv4Lease(previous, identity)
-			return previous, nil
+func (p *ipPool) configureAddressRanges(userPools map[string][]netip.Prefix) error {
+	p.ranges = make(map[poolKey][]netipx.IPRange)
+	var available netipx.IPSetBuilder
+	if p.HasIPv4() {
+		available.AddRange(netipx.IPRangeFrom(p.ipv4Start, p.ipv4End))
+		available.Remove(p.ipv4Server)
+		if p.ipv4Topology == ipv4TopologyNet30 && p.ipv4Server.As4()[3]&3 == 1 {
+			available.Remove(p.ipv4Server.Next())
 		}
 	}
-	lease, found := p.findAvailableIPv4Lease(identity, false)
-	if found {
-		p.commitIPv4Lease(lease, identity)
-		return lease, nil
+	if p.HasIPv6() {
+		available.AddPrefix(p.ipv6Prefix)
+		available.Remove(p.ipv6Prefix.Addr())
+		available.Remove(p.ipv6Server)
 	}
-	return ipv4PoolLease{}, ErrIPPoolExhausted
-}
-
-func (p *ipPool) AllocateIPv6() (netip.Addr, error) {
-	return p.AllocateIPv6ForIdentity("")
-}
-
-func (p *ipPool) AllocateIPv6ForIdentity(identity string) (netip.Addr, error) {
-	if !p.HasIPv6() {
-		return netip.Addr{}, E.New("ipv6 pool not configured")
+	usable, err := available.IPSet()
+	if err != nil {
+		return err
 	}
-	p.access.Lock()
-	defer p.access.Unlock()
-	if identity != "" {
-		if previous, found := p.findAvailableIPv6Address(identity, true); found {
-			p.commitIPv6Address(previous, identity)
-			return previous, nil
+	if len(userPools) == 0 {
+		p.addRanges("", usable)
+		return nil
+	}
+	for username, prefixes := range userPools {
+		for _, prefix := range prefixes {
+			var assigned netipx.IPSetBuilder
+			assigned.AddPrefix(prefix)
+			assigned.Intersect(usable)
+			addresses, err := assigned.IPSet()
+			if err != nil {
+				return E.Cause(err, "address pool for user ", username)
+			}
+			if !p.addRanges(username, addresses) {
+				return E.New("address pool ", prefix, " for user ", username, " has no usable addresses")
+			}
+			available.RemovePrefix(prefix)
 		}
 	}
-	address, found := p.findAvailableIPv6Address(identity, false)
-	if found {
-		p.commitIPv6Address(address, identity)
-		return address, nil
+	shared, err := available.IPSet()
+	if err != nil {
+		return err
 	}
-	return netip.Addr{}, ErrIPPoolExhausted
+	p.addRanges("", shared)
+	return nil
+}
+
+func (p *ipPool) addRanges(username string, addresses *netipx.IPSet) bool {
+	var added bool
+	for _, r := range addresses.Ranges() {
+		key := poolKey{username: username, ipv4: r.From().Is4()}
+		if key.ipv4 && p.ipv4Topology == ipv4TopologyNet30 {
+			// OpenVPN assigns the second host of each /30 to the client.
+			first := addIPv4(r.From(), int64((2-r.From().As4()[3])&3))
+			if !first.IsValid() || first.Compare(r.To()) > 0 {
+				continue
+			}
+			r = netipx.IPRangeFrom(first, r.To())
+		}
+		p.ranges[key] = append(p.ranges[key], r)
+		added = true
+	}
+	return added
+}
+
+func (p *ipPool) AllocateIPv4(username, identity string) (ipv4PoolLease, error) {
+	p.access.Lock()
+	defer p.access.Unlock()
+	address := p.findAvailableAddress(username, identity, true)
+	if !address.IsValid() {
+		return ipv4PoolLease{}, ErrIPPoolExhausted
+	}
+	lease := p.ipv4Lease(address)
+	p.commitIPv4Lease(lease, identity)
+	return lease, nil
+}
+
+func (p *ipPool) AllocateIPv6(username, identity string) (netip.Addr, error) {
+	p.access.Lock()
+	defer p.access.Unlock()
+	address := p.findAvailableAddress(username, identity, false)
+	if !address.IsValid() {
+		return netip.Addr{}, ErrIPPoolExhausted
+	}
+	if p.ipv6Identity[address] == "" && len(p.ipv6Address) >= ipPoolMaximumSize {
+		identity = ""
+	}
+	p.commitIPv6Address(address, identity)
+	return address, nil
 }
 
 func (p *ipPool) Release(address netip.Addr) {
@@ -259,70 +310,54 @@ func (p *ipPool) Release(address netip.Addr) {
 	}
 }
 
-func (p *ipPool) visitIPv4Leases(visitor func(ipv4PoolLease) bool) {
-	switch p.ipv4Topology {
-	case ipv4TopologySubnet, ipv4TopologyP2P:
-		for client := p.ipv4Start; client.IsValid() && client.Compare(p.ipv4End) <= 0; client = client.Next() {
-			if client == p.ipv4Server {
-				continue
-			}
-			lease := ipv4PoolLease{Client: client}
-			if p.ipv4Topology == ipv4TopologyP2P {
-				lease.Peer = p.ipv4Server
-			}
-			if !visitor(lease) {
-				return
-			}
-		}
-	case ipv4TopologyNet30:
-		for block := p.ipv4Start; block.IsValid() && block.Compare(p.ipv4End) <= 0; block = addIPv4(block, 4) {
-			peer := addIPv4(block, 1)
-			client := addIPv4(block, 2)
-			if !peer.IsValid() || !client.IsValid() || client.Compare(p.ipv4End) > 0 {
-				return
-			}
-			if peer == p.ipv4Server || client == p.ipv4Server {
-				continue
-			}
-			if !visitor(ipv4PoolLease{Client: client, Peer: peer}) {
-				return
-			}
+func (p *ipPool) findAvailableAddress(username, identity string, ipv4 bool) netip.Addr {
+	ranges := p.ranges[poolKey{username: username, ipv4: ipv4}]
+	if len(ranges) == 0 {
+		ranges = p.ranges[poolKey{ipv4: ipv4}]
+	}
+	used, previous, released := p.ipv6UsedSet, p.ipv6Address, p.ipv6Released
+	if ipv4 {
+		used, previous, released = p.ipv4UsedSet, p.ipv4Address, p.ipv4Released
+	}
+	if address, found := previous[identity]; found {
+		if _, inUse := used[address]; !inUse && slices.ContainsFunc(ranges, func(r netipx.IPRange) bool {
+			return r.Contains(address)
+		}) {
+			return address
 		}
 	}
-}
-
-func (p *ipPool) findAvailableIPv4Lease(identity string, requireIdentity bool) (ipv4PoolLease, bool) {
-	if requireIdentity {
-		previous := p.ipv4Address[identity]
-		if !previous.IsValid() {
-			return ipv4PoolLease{}, false
-		}
-		if _, used := p.ipv4UsedSet[previous]; used {
-			return ipv4PoolLease{}, false
-		}
-		return p.ipv4Lease(previous), true
-	}
-	var selected ipv4PoolLease
+	var selected netip.Addr
 	var selectedRelease time.Time
-	p.visitIPv4Leases(func(candidate ipv4PoolLease) bool {
-		if _, used := p.ipv4UsedSet[candidate.Client]; used {
-			return true
+	visited := 0
+	for _, r := range ranges {
+		for current := r.From(); current.IsValid() && current.Compare(r.To()) <= 0; {
+			if visited >= ipPoolMaximumSize {
+				return selected
+			}
+			visited++
+			candidate := current
+			if ipv4 && p.ipv4Topology == ipv4TopologyNet30 {
+				current = addIPv4(current, 4)
+			} else {
+				current = current.Next()
+			}
+			if _, inUse := used[candidate]; inUse {
+				continue
+			}
+			if identity == "" {
+				return candidate
+			}
+			releaseTime := released[candidate]
+			if releaseTime.IsZero() {
+				return candidate
+			}
+			if !selected.IsValid() || releaseTime.Before(selectedRelease) {
+				selected = candidate
+				selectedRelease = releaseTime
+			}
 		}
-		if identity == "" {
-			selected = candidate
-			return false
-		}
-		released := p.ipv4Released[candidate.Client]
-		if !selected.Client.IsValid() || released.Before(selectedRelease) {
-			selected = candidate
-			selectedRelease = released
-		}
-		if released.IsZero() {
-			return false
-		}
-		return true
-	})
-	return selected, selected.Client.IsValid()
+	}
+	return selected
 }
 
 func (p *ipPool) ipv4Lease(address netip.Addr) ipv4PoolLease {
@@ -353,44 +388,6 @@ func (p *ipPool) commitIPv4Lease(lease ipv4PoolLease, identity string) {
 	} else {
 		delete(p.ipv4Identity, lease.Client)
 	}
-}
-
-func (p *ipPool) findAvailableIPv6Address(identity string, requireIdentity bool) (netip.Addr, bool) {
-	if requireIdentity {
-		previous := p.ipv6Address[identity]
-		if !previous.IsValid() || !p.ipv6Prefix.Contains(previous) || previous == p.ipv6Server {
-			return netip.Addr{}, false
-		}
-		_, used := p.ipv6UsedSet[previous]
-		return previous, !used
-	}
-	var selected netip.Addr
-	var selectedRelease time.Time
-	visited := 0
-	for current := p.ipv6Prefix.Addr().Next(); current.IsValid() && p.ipv6Prefix.Contains(current) && visited < ipPoolMaximumSize; current = current.Next() {
-		if current == p.ipv6Server {
-			continue
-		}
-		visited++
-		if _, used := p.ipv6UsedSet[current]; used {
-			continue
-		}
-		if identity == "" {
-			return current, true
-		}
-		if p.ipv6Identity[current] == "" && len(p.ipv6Address) >= ipPoolMaximumSize {
-			continue
-		}
-		released := p.ipv6Released[current]
-		if !selected.IsValid() || released.Before(selectedRelease) {
-			selected = current
-			selectedRelease = released
-		}
-		if released.IsZero() {
-			break
-		}
-	}
-	return selected, selected.IsValid()
 }
 
 func (p *ipPool) commitIPv6Address(address netip.Addr, identity string) {

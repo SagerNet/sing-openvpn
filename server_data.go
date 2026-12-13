@@ -208,7 +208,7 @@ func (s *Server) prepareServerDataPlane() error {
 	if err != nil {
 		return err
 	}
-	if !pool.HasIPv4() && !pool.HasIPv6() {
+	if !pool.HasIPv4() && !pool.HasIPv6() && len(s.options.Tunnel.UserAddressPools) == 0 {
 		return nil
 	}
 	if pool.HasIPv4() {
@@ -228,6 +228,10 @@ func (s *Server) prepareServerDataPlane() error {
 				return err
 			}
 		}
+	}
+	err = pool.configureAddressRanges(s.options.Tunnel.UserAddressPools)
+	if err != nil {
+		return err
 	}
 	s.ipPool = pool
 	return nil

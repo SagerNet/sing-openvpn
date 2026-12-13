@@ -237,11 +237,12 @@ type ServerTimingOptions struct {
 }
 
 type ServerTunnelOptions struct {
-	AddressPools   []netip.Prefix
-	Topology       string
-	LocalAddress   []netip.Prefix
-	VPNGateway     netip.Addr
-	VPNGatewayIPv6 netip.Addr
+	AddressPools     []netip.Prefix
+	UserAddressPools map[string][]netip.Prefix
+	Topology         string
+	LocalAddress     []netip.Prefix
+	VPNGateway       netip.Addr
+	VPNGatewayIPv6   netip.Addr
 }
 
 type ServerPushOptions struct {
