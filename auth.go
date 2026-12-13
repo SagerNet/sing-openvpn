@@ -37,10 +37,10 @@ func authPendingDeadline(options ClientOptions, controlRecord []byte) time.Time 
 // at that point. The record is what every key_method_2_write sends, survives
 // failed attempts and renegotiations, and is dropped only by ssl_purge_auth.
 type stagedCredentials struct {
-	defined     bool
-	interactive bool
-	username    string
-	password    string
+	defined           bool
+	challengeResponse bool
+	username          string
+	password          string
 }
 
 func (c *Client) sessionCredentials(useActiveAuthToken bool) (string, string) {
@@ -51,20 +51,20 @@ func (c *Client) sessionCredentials(useActiveAuthToken bool) (string, string) {
 			return c.noteSentCredentials(tokenUsername, tokenPassword, false)
 		}
 	}
-	return c.noteSentCredentials(staged.username, staged.password, staged.interactive)
+	return c.noteSentCredentials(staged.username, staged.password, staged.challengeResponse)
 }
 
-func (c *Client) noteSentCredentials(username string, password string, usedInteractive bool) (string, string) {
+func (c *Client) noteSentCredentials(username string, password string, challengeResponse bool) (string, string) {
 	c.authentication.access.Lock()
-	c.authentication.sentInteractiveCredentials = usedInteractive
+	c.authentication.sentChallengeResponse = challengeResponse
 	c.authentication.access.Unlock()
 	return username, password
 }
 
-func (c *Client) lastSentCredentialsInteractive() bool {
+func (c *Client) lastSentChallengeResponse() bool {
 	c.authentication.access.Lock()
 	defer c.authentication.access.Unlock()
-	return c.authentication.sentInteractiveCredentials
+	return c.authentication.sentChallengeResponse
 }
 
 func (c *Client) loadStagedCredentials() stagedCredentials {
@@ -73,15 +73,21 @@ func (c *Client) loadStagedCredentials() stagedCredentials {
 	return c.authentication.staged
 }
 
-func (c *Client) stageCredentials(username string, password string, interactive bool) {
+func (c *Client) stageCredentials(username string, password string, challengeResponse bool) {
 	c.authentication.access.Lock()
 	c.authentication.staged = stagedCredentials{
-		defined:     true,
-		interactive: interactive,
-		username:    username,
-		password:    password,
+		defined:           true,
+		challengeResponse: challengeResponse,
+		username:          username,
+		password:          password,
 	}
 	c.authentication.access.Unlock()
+}
+
+func isInteractiveUserPassAuth(authentication ClientAuthenticationOptions) bool {
+	return resolveAuthRetryMode(authentication.AuthRetry) == AuthRetryModeInteract &&
+		authentication.StaticChallenge == "" &&
+		authentication.Username != ""
 }
 
 // Upstream ssl_purge_auth (ssl.c) drops auth_user_pass so that the next
@@ -113,9 +119,9 @@ func resolveAuthTokenCredentials(options ClientOptions, configuration TunnelConf
 		}
 		return username, configuration.AuthToken, true
 	}
-	username := options.Authentication.Username
+	username := stagedUsername
 	if username == "" {
-		username = stagedUsername
+		username = options.Authentication.Username
 	}
 	if username == "" {
 		return "", "", false

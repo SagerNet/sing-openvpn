@@ -123,6 +123,9 @@ func (c *Client) acquireSessionCredentials(ctx context.Context, useActiveAuthTok
 	}
 	authentication := c.options.Authentication
 	if authentication.StaticChallenge == "" {
+		if isInteractiveUserPassAuth(authentication) && authentication.Password == "" {
+			return c.acquireInteractiveUserPass(ctx, authentication.Username)
+		}
 		c.stageCredentials(authentication.Username, authentication.Password, false)
 		return nil
 	}
@@ -161,6 +164,27 @@ func (c *Client) acquireSessionCredentials(ctx context.Context, useActiveAuthTok
 	return nil
 }
 
+func (c *Client) acquireInteractiveUserPass(ctx context.Context, username string) error {
+	for {
+		response, err := c.awaitChallengeResponse(ctx, Challenge{
+			Kind:     ChallengeCredentials,
+			Username: username,
+		})
+		if err != nil {
+			return err
+		}
+		if response.Username != "" {
+			username = response.Username
+		}
+		if username == "" || response.Password == "" {
+			c.notePreviousAuthFailure("username and password are required")
+			continue
+		}
+		c.stageCredentials(username, response.Password, false)
+		return nil
+	}
+}
+
 func (c *Client) interceptAuthChallenge(ctx context.Context, sessionErr error) (bool, error) {
 	challengeErr, isChallenge := E.Cast[*AuthChallengeError](sessionErr)
 	if isChallenge {
@@ -169,7 +193,7 @@ func (c *Client) interceptAuthChallenge(ctx context.Context, sessionErr error) (
 		// answer instead of reusing the rejected credentials.
 		rejected := c.loadStagedCredentials()
 		c.purgeStagedCredentials()
-		if c.lastSentCredentialsInteractive() {
+		if c.lastSentChallengeResponse() {
 			c.notePreviousAuthFailure(ErrAuthenticationFailed.Error())
 		}
 		response, err := c.awaitChallengeResponse(ctx, Challenge{
@@ -204,7 +228,22 @@ func (c *Client) interceptAuthChallenge(ctx context.Context, sessionErr error) (
 	if isTokenFailure {
 		return false, nil
 	}
-	if !c.lastSentCredentialsInteractive() {
+	authentication := c.options.Authentication
+	if isInteractiveUserPassAuth(authentication) {
+		rejected := c.loadStagedCredentials()
+		c.purgeStagedCredentials()
+		c.notePreviousAuthFailure(interactiveAuthFailureReason(sessionErr))
+		username := rejected.username
+		if username == "" {
+			username = authentication.Username
+		}
+		err := c.acquireInteractiveUserPass(ctx, username)
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if !c.lastSentChallengeResponse() {
 		return false, nil
 	}
 	c.purgeStagedCredentials()

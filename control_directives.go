@@ -105,7 +105,11 @@ func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.T
 		return
 	}
 	challenge.ID = newChallengeID()
-	challenge.Username = c.parent.options.Authentication.Username
+	username := c.parent.loadStagedCredentials().username
+	if username == "" {
+		username = c.parent.options.Authentication.Username
+	}
+	challenge.Username = username
 	challenge.Deadline = deadline
 	state := &pendingChallengeState{
 		challenge: challenge,

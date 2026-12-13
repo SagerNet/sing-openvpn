@@ -42,7 +42,7 @@ type clientAuthenticationSession struct {
 	updated                     chan struct{}
 	pendingChallenge            *pendingChallengeState
 	staged                      stagedCredentials
-	sentInteractiveCredentials  bool
+	sentChallengeResponse       bool
 	previousAuthenticationError string
 	closed                      bool
 }
