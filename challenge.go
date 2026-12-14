@@ -135,7 +135,7 @@ func (c *Client) updateChallengeDeadline(owner any, deadline time.Time) {
 
 func (c *Client) noteChallengeResponseSubmitted() {
 	c.authentication.access.Lock()
-	c.authentication.sentInteractiveCredentials = true
+	c.authentication.sentChallengeResponse = true
 	c.authentication.access.Unlock()
 }
 

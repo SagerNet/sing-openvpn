@@ -10,11 +10,13 @@ import (
 
 type ServerDataPacket struct {
 	PeerAddress string
+	Username    string
 	Payload     []byte
 }
 
 type ServerDataBuffer struct {
 	PeerAddress string
+	Username    string
 	Buffer      *buf.Buffer
 }
 
@@ -47,6 +49,7 @@ func (s *Server) ReadDataPacket(ctx context.Context) (ServerDataPacket, error) {
 	packetBuffer.Buffer.Release()
 	return ServerDataPacket{
 		PeerAddress: packetBuffer.PeerAddress,
+		Username:    packetBuffer.Username,
 		Payload:     payload,
 	}, nil
 }
@@ -270,6 +273,7 @@ func (s *Server) pushIncomingDataPackets(packets []ServerDataPacket) {
 		}
 		packetBuffers = append(packetBuffers, ServerDataBuffer{
 			PeerAddress: packet.PeerAddress,
+			Username:    packet.Username,
 			Buffer:      newDataPacketBuffer(s.options.DataChannel.PacketHeadroom, packet.Payload),
 		})
 	}
@@ -427,6 +431,7 @@ func (s *tlsServerSession) deliverIncomingPayloads(payloads [][]byte, codec data
 		}
 		packets = append(packets, ServerDataPacket{
 			PeerAddress: s.peerAddress,
+			Username:    s.authenticatedUsername,
 			Payload:     clamp.Apply(payload),
 		})
 	}
@@ -458,6 +463,7 @@ func (s *tlsServerSession) deliverIncomingBuffers(payloadBuffers []*buf.Buffer, 
 		clamp.ApplyInPlace(payloadBuffer.Bytes())
 		packetBuffers = append(packetBuffers, ServerDataBuffer{
 			PeerAddress: s.peerAddress,
+			Username:    s.authenticatedUsername,
 			Buffer:      payloadBuffer,
 		})
 	}

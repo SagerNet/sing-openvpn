@@ -51,8 +51,11 @@ func TestInteractiveMissingPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	username, password := c.sessionCredentials(false)
-	if username != "employee" || password != "synthetic-password" || !c.lastSentCredentialsInteractive() {
+	if username != "employee" || password != "synthetic-password" {
 		t.Fatal("interactive credentials were not staged correctly")
+	}
+	if c.lastSentChallengeResponse() {
+		t.Fatal("ordinary credentials must not be marked as a challenge response")
 	}
 	if c.options.Authentication.Password != "" {
 		t.Fatal("must not modify the configuration password")

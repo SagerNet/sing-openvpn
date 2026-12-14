@@ -322,21 +322,163 @@ func TestOpenVPNInteropInteractiveUserPass(t *testing.T) {
 	challenge := waitForChallengeMatching(t, client, "ordinary credentials", 20*time.Second, func(candidate openvpn.Challenge) bool {
 		return candidate.Kind == openvpn.ChallengeCredentials
 	})
-	if challenge.Username != "test-user" || challenge.SecretMessage != "" {
-		t.Fatal("expected an ordinary credentials prompt for the configured username")
+	if challenge.Username != "test-user" || challenge.SecretMessage != "" || challenge.PreviousError != "" {
+		t.Fatalf("unexpected initial credentials challenge: %+v", challenge)
 	}
-	err := client.CompleteChallenge(challenge.ID, openvpn.ChallengeResponse{Password: "incorrect"})
+	err := client.CompleteChallenge(challenge.ID, openvpn.ChallengeResponse{})
+	if err != nil {
+		t.Fatalf("complete empty credentials challenge: %v", err)
+	}
+	emptyRetry := waitForChallengeMatching(t, client, "non-empty credentials", 10*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeCredentials && candidate.ID != challenge.ID && candidate.PreviousError != ""
+	})
+	if emptyRetry.Username != "test-user" {
+		t.Fatalf("unexpected username after empty password retry: %q", emptyRetry.Username)
+	}
+	err = client.CompleteChallenge(emptyRetry.ID, openvpn.ChallengeResponse{Password: "incorrect"})
 	if err != nil {
 		t.Fatalf("complete first credentials challenge: %v", err)
 	}
 
 	retry := waitForChallengeMatching(t, client, "retried credentials", 30*time.Second, func(candidate openvpn.Challenge) bool {
-		return candidate.Kind == openvpn.ChallengeCredentials && candidate.ID != challenge.ID && candidate.PreviousError != ""
+		return candidate.Kind == openvpn.ChallengeCredentials && candidate.ID != emptyRetry.ID && candidate.PreviousError != ""
 	})
 	err = client.CompleteChallenge(retry.ID, openvpn.ChallengeResponse{Password: "test-password"})
 	if err != nil {
 		t.Fatalf("complete retry credentials challenge: %v", err)
 	}
+	waitForClientIfconfig(t, client, 30*time.Second)
+	waitForNoChallenge(t, client, 10*time.Second)
+
+	configuredOptions := server.clientOptions(ctx)
+	configuredOptions.Transport.DialContext = nil
+	configuredOptions.Authentication.Password = "incorrect"
+	configuredOptions.Authentication.AuthRetry = "interact"
+	configuredClient := startInteractiveAuthClient(t, configuredOptions)
+	configuredRetry := waitForChallengeMatching(t, configuredClient, "configured password failure retry", 30*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeCredentials && candidate.PreviousError != ""
+	})
+	if configuredRetry.Username != "test-user" {
+		t.Fatalf("unexpected username on configured password retry: %q", configuredRetry.Username)
+	}
+	err = configuredClient.CancelChallenge(configuredRetry.ID)
+	if err != nil {
+		t.Fatalf("cancel configured password retry challenge: %v", err)
+	}
+	waitForClientTerminalError(t, configuredClient, 15*time.Second, openvpn.ErrChallengeCanceled)
+}
+
+func TestOpenVPNInteropInteractiveUserPassCRV1AndAuthToken(t *testing.T) {
+	t.Parallel()
+	env := requireInteropEnvironmentVersion(t, openVPNInteropDefaultVersion)
+	managementPort := reserveInteropPort(t, "tcp")
+	server := startInteractiveAuthServer(t, env, func(data *tlsServerTemplateData) {
+		data.ManagementPort = managementPort
+	})
+	management := dialManagementInterface(t, managementPort)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	clientOptions := server.clientOptions(ctx)
+	clientOptions.Transport.DialContext = nil
+	clientOptions.Authentication.Username = "configured-user"
+	clientOptions.Authentication.Password = ""
+	clientOptions.Authentication.AuthRetry = "interact"
+	client := startInteractiveAuthClient(t, clientOptions)
+
+	initial := waitForChallengeMatching(t, client, "initial interactive credentials", 20*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeCredentials
+	})
+	if initial.Username != "configured-user" || initial.PreviousError != "" {
+		t.Fatalf("unexpected initial credentials challenge: %+v", initial)
+	}
+	err := client.CompleteChallenge(initial.ID, openvpn.ChallengeResponse{
+		Username: "renamed-user",
+		Password: "wrong-password",
+	})
+	if err != nil {
+		t.Fatalf("complete initial credentials challenge: %v", err)
+	}
+
+	firstConnect := management.awaitClientAuthRequest(t, 30*time.Second)
+	if firstConnect.env["username"] != "renamed-user" || firstConnect.env["password"] != "wrong-password" {
+		t.Fatalf("unexpected first attempt credentials: username=%q password=%q", firstConnect.env["username"], firstConnect.env["password"])
+	}
+	management.send(t, "client-deny "+firstConnect.cid+" "+firstConnect.kid+` "denied"`)
+
+	retryCredentials := waitForChallengeMatching(t, client, "retried interactive credentials", 30*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeCredentials && candidate.ID != initial.ID
+	})
+	if retryCredentials.Username != "renamed-user" || retryCredentials.PreviousError == "" {
+		t.Fatalf("unexpected retried credentials challenge: %+v", retryCredentials)
+	}
+	err = client.CompleteChallenge(retryCredentials.ID, openvpn.ChallengeResponse{
+		Password: "good-password",
+	})
+	if err != nil {
+		t.Fatalf("complete retried credentials challenge: %v", err)
+	}
+
+	secondConnect := management.awaitClientAuthRequest(t, 30*time.Second)
+	if secondConnect.env["username"] != "renamed-user" || secondConnect.env["password"] != "good-password" {
+		t.Fatalf("unexpected second attempt credentials: username=%q password=%q", secondConnect.env["username"], secondConnect.env["password"])
+	}
+	management.send(t, "client-deny "+secondConnect.cid+" "+secondConnect.kid+
+		` "denied" "CRV1:R,E:state-1:cmVuYW1lZC11c2Vy:Please enter token PIN"`)
+
+	firstCRV1 := waitForChallengeMatching(t, client, "initial CRV1 after interactive credentials", 30*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeSecret
+	})
+	if firstCRV1.Username != "renamed-user" || firstCRV1.Message != "Please enter token PIN" {
+		t.Fatalf("unexpected initial CRV1 challenge: %+v", firstCRV1)
+	}
+	if firstCRV1.PreviousError != "" {
+		t.Fatalf("normal CRV1 challenge after interactive credentials unexpectedly reported previous error: %q", firstCRV1.PreviousError)
+	}
+	err = client.CompleteChallenge(firstCRV1.ID, openvpn.ChallengeResponse{Secret: "000000"})
+	if err != nil {
+		t.Fatalf("complete first CRV1 challenge with wrong code: %v", err)
+	}
+
+	thirdConnect := management.awaitClientAuthRequest(t, 30*time.Second)
+	if thirdConnect.env["username"] != "renamed-user" || thirdConnect.env["password"] != "CRV1::state-1::000000" {
+		t.Fatalf("unexpected first CRV1 credentials: username=%q password=%q", thirdConnect.env["username"], thirdConnect.env["password"])
+	}
+	management.send(t, "client-deny "+thirdConnect.cid+" "+thirdConnect.kid+
+		` "denied" "CRV1:R,E:state-2:cmVuYW1lZC11c2Vy:Please enter token PIN"`)
+
+	retriedCRV1 := waitForChallengeMatching(t, client, "retried CRV1 after wrong OTP", 30*time.Second, func(candidate openvpn.Challenge) bool {
+		return candidate.Kind == openvpn.ChallengeSecret && candidate.ID != firstCRV1.ID
+	})
+	if retriedCRV1.PreviousError == "" {
+		t.Fatal("retried CRV1 challenge after failed CRV1 response is missing previous error")
+	}
+	err = client.CompleteChallenge(retriedCRV1.ID, openvpn.ChallengeResponse{Secret: "8675309"})
+	if err != nil {
+		t.Fatalf("complete retried CRV1 challenge: %v", err)
+	}
+
+	fourthConnect := management.awaitClientAuthRequest(t, 30*time.Second)
+	if fourthConnect.env["username"] != "renamed-user" || fourthConnect.env["password"] != "CRV1::state-2::8675309" {
+		t.Fatalf("unexpected retried CRV1 credentials: username=%q password=%q", fourthConnect.env["username"], fourthConnect.env["password"])
+	}
+	management.send(t, "client-auth "+fourthConnect.cid+" "+fourthConnect.kid+"\npush \"auth-token session-token-1\"\nEND")
+
+	waitForClientIfconfig(t, client, 30*time.Second)
+	waitForNoChallenge(t, client, 10*time.Second)
+
+	client.RestartSession()
+	tokenReconnect := management.awaitClientAuthRequest(t, 30*time.Second)
+	if tokenReconnect.env["username"] != "renamed-user" {
+		t.Fatalf("auth-token reconnect used username %q instead of %q", tokenReconnect.env["username"], "renamed-user")
+	}
+	if tokenReconnect.env["password"] != "session-token-1" {
+		t.Fatalf("auth-token reconnect sent password %q instead of pushed auth-token", tokenReconnect.env["password"])
+	}
+	if pending := client.PendingChallenge(); pending != nil {
+		t.Fatalf("auth-token reconnect unexpectedly prompted for challenge: %+v", *pending)
+	}
+	management.send(t, "client-auth-nt "+tokenReconnect.cid+" "+tokenReconnect.kid)
 	waitForClientIfconfig(t, client, 30*time.Second)
 	waitForNoChallenge(t, client, 10*time.Second)
 }
