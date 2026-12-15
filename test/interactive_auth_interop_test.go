@@ -315,6 +315,7 @@ func TestOpenVPNInteropInteractiveUserPass(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	clientOptions := server.clientOptions(ctx)
+	clientOptions.Authentication.Username = ""
 	clientOptions.Authentication.Password = ""
 	clientOptions.Authentication.AuthRetry = "interact"
 	client := startInteractiveAuthClient(t, clientOptions)
@@ -322,7 +323,7 @@ func TestOpenVPNInteropInteractiveUserPass(t *testing.T) {
 	challenge := waitForChallengeMatching(t, client, "ordinary credentials", 20*time.Second, func(candidate openvpn.Challenge) bool {
 		return candidate.Kind == openvpn.ChallengeCredentials
 	})
-	if challenge.Username != "test-user" || challenge.SecretMessage != "" || challenge.PreviousError != "" {
+	if challenge.Username != "" || challenge.SecretMessage != "" || challenge.PreviousError != "" {
 		t.Fatalf("unexpected initial credentials challenge: %+v", challenge)
 	}
 	err := client.CompleteChallenge(challenge.ID, openvpn.ChallengeResponse{})
@@ -332,10 +333,10 @@ func TestOpenVPNInteropInteractiveUserPass(t *testing.T) {
 	emptyRetry := waitForChallengeMatching(t, client, "non-empty credentials", 10*time.Second, func(candidate openvpn.Challenge) bool {
 		return candidate.Kind == openvpn.ChallengeCredentials && candidate.ID != challenge.ID && candidate.PreviousError != ""
 	})
-	if emptyRetry.Username != "test-user" {
-		t.Fatalf("unexpected username after empty password retry: %q", emptyRetry.Username)
+	if emptyRetry.Username != "" {
+		t.Fatalf("unexpected username after empty credentials retry: %q", emptyRetry.Username)
 	}
-	err = client.CompleteChallenge(emptyRetry.ID, openvpn.ChallengeResponse{Password: "incorrect"})
+	err = client.CompleteChallenge(emptyRetry.ID, openvpn.ChallengeResponse{Username: "test-user", Password: "incorrect"})
 	if err != nil {
 		t.Fatalf("complete first credentials challenge: %v", err)
 	}
@@ -343,6 +344,9 @@ func TestOpenVPNInteropInteractiveUserPass(t *testing.T) {
 	retry := waitForChallengeMatching(t, client, "retried credentials", 30*time.Second, func(candidate openvpn.Challenge) bool {
 		return candidate.Kind == openvpn.ChallengeCredentials && candidate.ID != emptyRetry.ID && candidate.PreviousError != ""
 	})
+	if retry.Username != "test-user" {
+		t.Fatalf("unexpected username on rejected credentials retry: %q", retry.Username)
+	}
 	err = client.CompleteChallenge(retry.ID, openvpn.ChallengeResponse{Password: "test-password"})
 	if err != nil {
 		t.Fatalf("complete retry credentials challenge: %v", err)

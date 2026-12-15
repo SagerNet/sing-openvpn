@@ -86,8 +86,7 @@ func (c *Client) stageCredentials(username string, password string, challengeRes
 
 func isInteractiveUserPassAuth(authentication ClientAuthenticationOptions) bool {
 	return resolveAuthRetryMode(authentication.AuthRetry) == AuthRetryModeInteract &&
-		authentication.StaticChallenge == "" &&
-		authentication.Username != ""
+		authentication.StaticChallenge == ""
 }
 
 // Upstream ssl_purge_auth (ssl.c) drops auth_user_pass so that the next
