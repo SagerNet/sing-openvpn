@@ -38,6 +38,10 @@ func (s *Server) DroppedIncomingDataPackets() uint64 {
 	return s.droppedIncomingDataPackets.Load()
 }
 
+func (s *Server) AuthenticatedUsername(sourceAddress netip.Addr) string {
+	return s.routes.Username(sourceAddress)
+}
+
 func (s *Server) ReadDataPacket(ctx context.Context) (ServerDataPacket, error) {
 	packetBuffer, err := s.ReadDataPacketBuffer(ctx)
 	if err != nil {
