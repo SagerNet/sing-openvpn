@@ -487,7 +487,7 @@ func runTLSClientToRealServerScenario(t *testing.T, env interopEnvironment, scen
 	}
 	if mssCapture != nil {
 		sourceAddress, destinationAddress := tunnelEchoAddresses(configuration)
-		synPacket := buildIPv4TCPSYNPacket(t, sourceAddress, destinationAddress, 0x9c40, 9, 1460, 0)
+		synPacket := buildTCPSYNPacket(t, sourceAddress, destinationAddress, 0x9c40, 9, 1460, 0)
 		writeClientDataPacket(t, client, synPacket, 10*time.Second)
 		decodedPackets := mssCapture.Decode(t)
 		expectedMSS := "mss " + fmt.Sprintf("%d", scenario.ExpectedMSS)

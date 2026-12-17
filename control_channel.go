@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-openvpn/proto"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -264,11 +265,11 @@ func acknowledgmentArrayLength(acknowledgmentCount int) int {
 }
 
 func controlChannelDatagramOverhead(remoteAddress net.Addr) int {
-	ipHeaderSize := ipv6HeaderLength
+	ipHeaderSize := header.IPv6MinimumSize
 	if remoteAddress != nil && M.SocksaddrFromNet(remoteAddress).Addr.Is4() {
-		ipHeaderSize = ipv4HeaderMinLength
+		ipHeaderSize = header.IPv4MinimumSize
 	}
-	return ipHeaderSize + udpHeaderLength
+	return ipHeaderSize + header.UDPMinimumSize
 }
 
 // Upstream control_packet_needs_wkc keeps the wrapped client key on reliable

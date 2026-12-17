@@ -11,6 +11,7 @@ import (
 	"time"
 
 	. "github.com/sagernet/sing-openvpn"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -325,35 +326,29 @@ func receiveTunnelConfigurationEvent(t *testing.T, eventCh <-chan TunnelConfigur
 }
 
 func makeIPv4TestPacket(source string, destination string, payload []byte) []byte {
-	sourceAddress := netip.MustParseAddr(source).As4()
-	destinationAddress := netip.MustParseAddr(destination).As4()
-	totalLength := 20 + len(payload)
-	packet := make([]byte, totalLength)
-	packet[0] = 0x45
-	packet[2] = byte(totalLength >> 8)
-	packet[3] = byte(totalLength)
-	packet[8] = 64
-	packet[9] = 17
-	copy(packet[12:16], sourceAddress[:])
-	copy(packet[16:20], destinationAddress[:])
-	copy(packet[20:], payload)
+	packet := make(header.IPv4, header.IPv4MinimumSize+len(payload))
+	packet.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(packet)),
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     netip.MustParseAddr(source),
+		DstAddr:     netip.MustParseAddr(destination),
+	})
+	copy(packet.Payload(), payload)
 	return packet
 }
 
 func buildIPv6TestPacket(t *testing.T, source string, destination string, payload []byte) []byte {
 	t.Helper()
-	sourceAddress := netip.MustParseAddr(source).As16()
-	destinationAddress := netip.MustParseAddr(destination).As16()
-	totalLength := 40 + len(payload)
-	packet := make([]byte, totalLength)
-	packet[0] = 0x60
-	packet[4] = byte(len(payload) >> 8)
-	packet[5] = byte(len(payload))
-	packet[6] = 17
-	packet[7] = 64
-	copy(packet[8:24], sourceAddress[:])
-	copy(packet[24:40], destinationAddress[:])
-	copy(packet[40:], payload)
+	packet := make(header.IPv6, header.IPv6MinimumSize+len(payload))
+	packet.Encode(&header.IPv6Fields{
+		PayloadLength:     uint16(len(payload)),
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           netip.MustParseAddr(source),
+		DstAddr:           netip.MustParseAddr(destination),
+	})
+	copy(packet.Payload(), payload)
 	return packet
 }
 

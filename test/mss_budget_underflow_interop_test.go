@@ -124,7 +124,7 @@ func observeMSSFixClampOnPeerTUN(t *testing.T, env interopEnvironment, phase mss
 
 	capture := startInteropPacketCapture(t, serverContainer, workspace, phase.name,
 		fmt.Sprintf("tcp dst port %d and tcp[tcpflags] & tcp-syn != 0", phase.destinationPort))
-	synPacket := buildIPv4TCPSYNPacket(t, sourceAddress, destinationAddress, phase.sourcePort, phase.destinationPort, mssFixUnderflowAdvertisedMSS, 0)
+	synPacket := buildTCPSYNPacket(t, sourceAddress, destinationAddress, phase.sourcePort, phase.destinationPort, mssFixUnderflowAdvertisedMSS, 0)
 	writeClientDataPacket(t, client, synPacket, 10*time.Second)
 	decodedPackets := capture.Decode(t)
 	if !strings.Contains(decodedPackets, "(correct)") {

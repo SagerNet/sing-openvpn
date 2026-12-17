@@ -125,7 +125,7 @@ func (s *staticKeyClientSession) Start() error {
 	s.lastInboundTime = now
 	s.lastOutboundTime = now
 	s.ready = true
-	s.tunnel.startLoop(s.readLoop)
+	s.tunnel.loops.Go(s.readLoop)
 	s.access.Unlock()
 	s.tunnel.signalStateChanged()
 	s.tunnel.publish(TunnelConfigurationEventInitial)

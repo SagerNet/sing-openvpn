@@ -289,8 +289,8 @@ func (c *tlsClient) Start() error {
 	c.installInitialDataCodec(initialCodec, selectedCipher, c.options.Timing.RenegotiationBytes, c.options.Timing.RenegotiationPackets)
 	c.setReady(true)
 	c.tunnel.publish(TunnelConfigurationEventInitial)
-	c.tunnel.startLoop(c.controlMessageLoop)
-	c.tunnel.startLoop(keepalive.runLoop)
+	c.tunnel.loops.Go(c.controlMessageLoop)
+	c.tunnel.loops.Go(keepalive.runLoop)
 	return nil
 }
 

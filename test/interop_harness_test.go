@@ -23,6 +23,7 @@ import (
 	"time"
 
 	openvpn "github.com/sagernet/sing-openvpn"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	typesapi "github.com/docker/docker/api/types"
@@ -1055,108 +1056,98 @@ func buildStaticICMPEchoRequest(t *testing.T, source netip.Addr, destination net
 	if !source.Is4() || !destination.Is4() {
 		t.Fatal("only IPv4 ICMP echo is implemented in the real interop harness")
 	}
-	icmpPacket := make([]byte, 8+len(payload))
-	icmpPacket[0] = 8
-	icmpPacket[1] = 0
-	binary.BigEndian.PutUint16(icmpPacket[4:6], identifier)
-	binary.BigEndian.PutUint16(icmpPacket[6:8], sequence)
-	copy(icmpPacket[8:], payload)
-	binary.BigEndian.PutUint16(icmpPacket[2:4], internetChecksum(icmpPacket))
-
-	ipv4Packet := make([]byte, 20+len(icmpPacket))
-	ipv4Packet[0] = 0x45
-	ipv4Packet[1] = 0
-	binary.BigEndian.PutUint16(ipv4Packet[2:4], uint16(len(ipv4Packet)))
-	binary.BigEndian.PutUint16(ipv4Packet[4:6], 0)
-	binary.BigEndian.PutUint16(ipv4Packet[6:8], 0)
-	ipv4Packet[8] = 64
-	ipv4Packet[9] = 1
-	copy(ipv4Packet[12:16], source.AsSlice())
-	copy(ipv4Packet[16:20], destination.AsSlice())
-	binary.BigEndian.PutUint16(ipv4Packet[10:12], internetChecksum(ipv4Packet[:20]))
-	copy(ipv4Packet[20:], icmpPacket)
-	return ipv4Packet
+	ip := make(header.IPv4, header.IPv4MinimumSize+header.ICMPv4MinimumSize+len(payload))
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(ip)),
+		TTL:         64,
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     source,
+		DstAddr:     destination,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	icmp := header.ICMPv4(ip.Payload())
+	icmp.SetType(header.ICMPv4Echo)
+	icmp.SetIdent(identifier)
+	icmp.SetSequence(sequence)
+	copy(icmp.Payload(), payload)
+	icmp.SetChecksum(header.ICMPv4Checksum(icmp, 0))
+	return ip
 }
 
-func buildIPv4TCPSYNPacket(t *testing.T, source netip.Addr, destination netip.Addr, sourcePort uint16, destinationPort uint16, segmentSize uint16, leadingNOPCount int) []byte {
+func buildTCPSYNPacket(t *testing.T, source netip.Addr, destination netip.Addr, sourcePort uint16, destinationPort uint16, segmentSize uint16, leadingNOPCount int) []byte {
 	t.Helper()
-	if !source.Is4() || !destination.Is4() {
-		t.Fatal("only IPv4 TCP is implemented in the real interop harness")
-	}
 	if leadingNOPCount < 0 || leadingNOPCount > 3 {
 		t.Fatal("leading NOP count must fit the TCP option padding")
 	}
-	const ipv4HeaderLength = 20
-	tcpHeaderLength := 24
+	tcpHeaderLength := header.TCPMinimumSize + header.TCPOptionMSSLength
 	if leadingNOPCount > 0 {
-		tcpHeaderLength = 28
+		tcpHeaderLength += 4
 	}
-	packet := make([]byte, ipv4HeaderLength+tcpHeaderLength)
-	packet[0] = 0x45
-	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
-	binary.BigEndian.PutUint16(packet[4:6], 0x2345)
-	packet[6] = 0x40
-	packet[8] = 64
-	packet[9] = 6
-	sourceBytes := source.As4()
-	destinationBytes := destination.As4()
-	copy(packet[12:16], sourceBytes[:])
-	copy(packet[16:20], destinationBytes[:])
-	binary.BigEndian.PutUint16(packet[10:12], internetChecksum(packet[:ipv4HeaderLength]))
-	tcpSegment := packet[ipv4HeaderLength:]
-	binary.BigEndian.PutUint16(tcpSegment[0:2], sourcePort)
-	binary.BigEndian.PutUint16(tcpSegment[2:4], destinationPort)
-	binary.BigEndian.PutUint32(tcpSegment[4:8], 1)
-	tcpSegment[12] = byte(tcpHeaderLength/4) << 4
-	tcpSegment[13] = 0x02
-	binary.BigEndian.PutUint16(tcpSegment[14:16], 65535)
-	optionOffset := 20
-	for range leadingNOPCount {
-		tcpSegment[optionOffset] = 1
-		optionOffset++
+	var packet []byte
+	switch {
+	case source.Is4() && destination.Is4():
+		ip := make(header.IPv4, header.IPv4MinimumSize+tcpHeaderLength)
+		ip.Encode(&header.IPv4Fields{
+			TotalLength: uint16(len(ip)),
+			ID:          0x2345,
+			Flags:       header.IPv4FlagDontFragment,
+			TTL:         64,
+			Protocol:    uint8(header.TCPProtocolNumber),
+			SrcAddr:     source,
+			DstAddr:     destination,
+		})
+		ip.SetChecksum(^ip.CalculateChecksum())
+		packet = ip
+	case source.Is6() && destination.Is6():
+		ip := make(header.IPv6, header.IPv6MinimumSize+tcpHeaderLength)
+		ip.Encode(&header.IPv6Fields{
+			PayloadLength:     uint16(tcpHeaderLength),
+			TransportProtocol: header.TCPProtocolNumber,
+			HopLimit:          64,
+			SrcAddr:           source,
+			DstAddr:           destination,
+		})
+		packet = ip
+	default:
+		t.Fatal("TCP SYN address families do not match")
 	}
-	tcpSegment[optionOffset] = 2
-	tcpSegment[optionOffset+1] = 4
-	binary.BigEndian.PutUint16(tcpSegment[optionOffset+2:optionOffset+4], segmentSize)
-	for paddingOffset := optionOffset + 4; paddingOffset < tcpHeaderLength; paddingOffset++ {
-		tcpSegment[paddingOffset] = 1
+	tcp := header.TCP(packet[len(packet)-tcpHeaderLength:])
+	tcp.Encode(&header.TCPFields{
+		SrcPort:    sourcePort,
+		DstPort:    destinationPort,
+		SeqNum:     1,
+		DataOffset: uint8(tcpHeaderLength),
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 65535,
+	})
+	options := tcp.Options()
+	for i := range leadingNOPCount {
+		options[i] = header.TCPOptionNOP
 	}
-	pseudoHeader := make([]byte, 12+len(tcpSegment))
-	copy(pseudoHeader[0:4], sourceBytes[:])
-	copy(pseudoHeader[4:8], destinationBytes[:])
-	pseudoHeader[9] = 6
-	binary.BigEndian.PutUint16(pseudoHeader[10:12], uint16(len(tcpSegment)))
-	copy(pseudoHeader[12:], tcpSegment)
-	binary.BigEndian.PutUint16(tcpSegment[16:18], internetChecksum(pseudoHeader))
+	optionLength := header.EncodeMSSOption(uint32(segmentSize), options[leadingNOPCount:])
+	header.AddTCPOptionPadding(options, leadingNOPCount+optionLength)
+	pseudoHeader := header.PseudoHeaderChecksum(header.TCPProtocolNumber, source.AsSlice(), destination.AsSlice(), uint16(tcpHeaderLength))
+	tcp.SetChecksum(^tcp.CalculateChecksum(pseudoHeader))
 	return packet
 }
 
 func buildStaticICMPEchoReply(request []byte) ([]byte, error) {
-	if len(request) < 28 {
-		return nil, E.New("short ipv4 icmp packet")
-	}
-	headerLength := int(request[0]&0x0f) * 4
-	if len(request) < headerLength+8 || headerLength < 20 {
-		return nil, E.New("invalid ipv4 header length")
-	}
-	if request[0]>>4 != 4 || request[9] != 1 {
+	ip := header.IPv4(request)
+	if !ip.IsValid(len(request)) || ip.TransportProtocol() != header.ICMPv4ProtocolNumber {
 		return nil, E.New("not an ipv4 icmp packet")
 	}
-	if request[headerLength] != 8 || request[headerLength+1] != 0 {
+	icmp := header.ICMPv4(ip.Payload())
+	if len(icmp) < header.ICMPv4MinimumSize || icmp.Type() != header.ICMPv4Echo || icmp.Code() != 0 {
 		return nil, E.New("not an icmp echo request")
 	}
-	reply := bytes.Clone(request)
-	copy(reply[12:16], request[16:20])
-	copy(reply[16:20], request[12:16])
-	reply[8] = 64
-	reply[10] = 0
-	reply[11] = 0
-	binary.BigEndian.PutUint16(reply[10:12], internetChecksum(reply[:headerLength]))
-	reply[headerLength] = 0
-	reply[headerLength+1] = 0
-	reply[headerLength+2] = 0
-	reply[headerLength+3] = 0
-	binary.BigEndian.PutUint16(reply[headerLength+2:headerLength+4], internetChecksum(reply[headerLength:]))
+	reply := header.IPv4(bytes.Clone(request))
+	reply.SetSourceAddr(ip.DestinationAddr())
+	reply.SetDestinationAddr(ip.SourceAddr())
+	reply.SetTTL(64)
+	reply.SetChecksum(^reply.CalculateChecksum())
+	echo := header.ICMPv4(reply.Payload())
+	echo.SetType(header.ICMPv4EchoReply)
+	echo.SetChecksum(header.ICMPv4Checksum(echo, 0))
 	return reply, nil
 }
 

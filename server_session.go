@@ -288,17 +288,13 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 	sessionLoopContext, cancelSessionLoops := context.WithCancel(s.sessionContext)
 	defer cancelSessionLoops()
 	var sessionLoopWaitGroup sync.WaitGroup
-	sessionLoopWaitGroup.Add(1)
-	go func() {
-		defer sessionLoopWaitGroup.Done()
+	sessionLoopWaitGroup.Go(func() {
 		s.runRenegotiationLoop(sessionLoopContext)
-	}()
+	})
 	if pingEnabled {
-		sessionLoopWaitGroup.Add(1)
-		go func() {
-			defer sessionLoopWaitGroup.Done()
+		sessionLoopWaitGroup.Go(func() {
 			pinger.runLoop(sessionLoopContext)
-		}()
+		})
 	}
 	controlLoopErr := s.runControlLoop(clientMessage.PeerInfo)
 	cancelSessionLoops()

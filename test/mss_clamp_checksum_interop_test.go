@@ -75,13 +75,13 @@ func TestOpenVPNInteropClampedUnalignedMSSOptionKeepsTCPChecksumValid(t *testing
 		unalignedDestinationPort = 9
 		clampedMSS               = 1136
 	)
-	alignedSYN := buildIPv4TCPSYNPacket(t, sourceAddress, destinationAddress, alignedSourcePort, alignedDestinationPort, 1460, 0)
+	alignedSYN := buildTCPSYNPacket(t, sourceAddress, destinationAddress, alignedSourcePort, alignedDestinationPort, 1460, 0)
 	writeClientDataPacket(t, client, alignedSYN, 10*time.Second)
 	awaitTunnelTCPReset(t, client, alignedSourcePort, alignedDestinationPort, 10*time.Second, "aligned MSS option")
 
 	capture := startInteropPacketCapture(t, serverContainer, workspace, "unaligned-mss",
 		fmt.Sprintf("tcp dst port %d and tcp[tcpflags] & tcp-syn != 0", unalignedDestinationPort))
-	unalignedSYN := buildIPv4TCPSYNPacket(t, sourceAddress, destinationAddress, unalignedSourcePort, unalignedDestinationPort, 1460, 1)
+	unalignedSYN := buildTCPSYNPacket(t, sourceAddress, destinationAddress, unalignedSourcePort, unalignedDestinationPort, 1460, 1)
 	writeClientDataPacket(t, client, unalignedSYN, 10*time.Second)
 	decodedPackets := capture.Decode(t)
 	expectedMSS := fmt.Sprintf("mss %d", clampedMSS)

@@ -262,7 +262,9 @@ func (s *tlsServerSession) outgoingDataPayloads(payloads [][]byte, codec dataCod
 	)
 	outgoingPayloads := make([][][]byte, len(payloads))
 	for i, payload := range payloads {
-		outgoingPayloads[i] = [][]byte{append([]byte{}, clamp.Apply(payload)...)}
+		packet := bytes.Clone(payload)
+		clamp.ApplyInPlace(packet)
+		outgoingPayloads[i] = [][]byte{packet}
 	}
 	return outgoingPayloads
 }

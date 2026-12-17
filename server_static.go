@@ -226,17 +226,11 @@ func (s *staticKeyServer) readLoop() {
 }
 
 func (s *staticKeyServer) validSource(packet []byte) bool {
-	source, parsed := sourceFromIPPacket(packet)
-	if !parsed {
-		return false
-	}
+	source := sourceFromIPPacket(packet)
 	if source.Is4() {
-		return s.parent.options.Tunnel.VPNGateway.IsValid() && source == s.parent.options.Tunnel.VPNGateway
+		return source == s.parent.options.Tunnel.VPNGateway
 	}
-	if source.Is6() {
-		return s.parent.options.Tunnel.VPNGatewayIPv6.IsValid() && source == s.parent.options.Tunnel.VPNGatewayIPv6
-	}
-	return false
+	return source.Is6() && source == s.parent.options.Tunnel.VPNGatewayIPv6
 }
 
 func (s *staticKeyServer) peerOutboundQueue(peerAddress string) (OutboundQueue, error) {

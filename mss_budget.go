@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -12,7 +13,7 @@ func calculateMSSClamp(mssFix uint32, mssFixMode string, dataFraming *dataChanne
 		return mssClamp{}
 	}
 	if mssFixMode == MSSFixModeFixed {
-		return mssClamp{enabled: true, maximumSegmentSize: uint16(mssFix - ipv4HeaderMinLength - tcpHeaderMinLength)}
+		return mssClamp{enabled: true, maximumSegmentSize: uint16(mssFix - header.IPv4MinimumSize - header.TCPMinimumSize)}
 	}
 	if mssFixMode == MSSFixModeMTU {
 		packetHeaderSize += outerTransportOverhead
@@ -21,19 +22,19 @@ func calculateMSSClamp(mssFix uint32, mssFixMode string, dataFraming *dataChanne
 		int(mssFix),
 		codec,
 		packetHeaderSize,
-		ipv4HeaderMinLength+tcpHeaderMinLength+dataFraming.payloadOverhead(),
+		header.IPv4MinimumSize+header.TCPMinimumSize+dataFraming.payloadOverhead(),
 	)
 	return mssClamp{enabled: true, maximumSegmentSize: uint16(payloadBudget)}
 }
 
 func openVPNOuterTransportOverhead(protocol string, remoteAddress net.Addr) int {
-	ipHeaderSize := ipv4HeaderMinLength
+	ipHeaderSize := header.IPv4MinimumSize
 	remoteIP := M.SocksaddrFromNet(remoteAddress).Addr.Unmap()
 	if remoteIP.Is6() || (!remoteIP.IsValid() && strings.HasSuffix(protocol, "6")) {
-		ipHeaderSize = ipv6HeaderLength
+		ipHeaderSize = header.IPv6MinimumSize
 	}
 	if strings.HasPrefix(protocol, "tcp") {
-		return ipHeaderSize + tcpHeaderMinLength
+		return ipHeaderSize + header.TCPMinimumSize
 	}
-	return ipHeaderSize + udpHeaderLength
+	return ipHeaderSize + header.UDPMinimumSize
 }

@@ -148,18 +148,12 @@ func (c *clientSessionData) outgoingDataPayloadBatches(payloads [][]byte, codec 
 		outerTransportOverhead,
 	)
 	outgoingPayloadBatches := make([][][]byte, len(payloads))
-	if dataFraming == nil {
-		for i, payload := range payloads {
-			outgoingPayloadBatches[i] = [][]byte{append([]byte{}, clamp.Apply(payload)...)}
-		}
-		return outgoingPayloadBatches
-	}
 	fragmentSize := 0
 	if dataChannelOptions.Fragment > 0 {
 		fragmentSize = calculateDataPayloadBudget(int(dataChannelOptions.Fragment), codec, packetHeaderSize, 4)
 	}
 	for i, payload := range payloads {
-		outgoingPayloads, encodeErr := dataFraming.Encode(clamp.Apply(payload), fragmentSize)
+		outgoingPayloads, encodeErr := dataFraming.Encode(payload, fragmentSize, clamp)
 		if encodeErr != nil {
 			c.outgoingPacketDropLog.Log(encodeErr)
 			continue
@@ -193,7 +187,7 @@ func (c *clientSessionData) outgoingDataBufferBatches(payloads []*buf.Buffer, co
 		fragmentSize = calculateDataPayloadBudget(int(dataChannelOptions.Fragment), codec, packetHeaderSize, 4)
 	}
 	for i, payload := range payloads {
-		outgoingPayloads, encodeErr := dataFraming.Encode(clamp.Apply(payload.Bytes()), fragmentSize)
+		outgoingPayloads, encodeErr := dataFraming.Encode(payload.Bytes(), fragmentSize, clamp)
 		headroom := payload.Start()
 		payload.Release()
 		if encodeErr != nil {
@@ -253,23 +247,13 @@ func (c *clientSessionData) decodeIncomingDataFramingBuffer(payload *buf.Buffer)
 }
 
 func (c *clientSessionData) handleIncomingDataPayloads(payloads [][]byte, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) {
-	if len(payloads) == 0 {
-		return
-	}
-	dataChannelOptions := c.dataPlane.options
-	clamp := calculateMSSClamp(
-		dataChannelOptions.MSSFix,
-		dataChannelOptions.MSSFixMode,
-		c.framing.Load(),
-		codec,
-		packetHeaderSize,
-		outerTransportOverhead,
-	)
-	clampedPayloads := make([][]byte, 0, len(payloads))
+	packetBuffers := make([]*buf.Buffer, 0, len(payloads))
 	for _, payload := range payloads {
-		clampedPayloads = append(clampedPayloads, clamp.Apply(payload))
+		if len(payload) > 0 {
+			packetBuffers = append(packetBuffers, newDataPacketBuffer(c.dataPlane.incomingPacketHeadroom(), payload))
+		}
 	}
-	c.pushIncomingDataPackets(clampedPayloads)
+	c.handleIncomingDataBuffers(packetBuffers, codec, packetHeaderSize, outerTransportOverhead)
 }
 
 func (c *clientSessionData) handleIncomingDataBuffers(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int, outerTransportOverhead int) {
@@ -299,20 +283,6 @@ func newDataPacketBuffer(headroom int, packet []byte) *buf.Buffer {
 	packetBuffer.Advance(headroom)
 	_, _ = packetBuffer.Write(packet)
 	return packetBuffer
-}
-
-func (c *clientSessionData) pushIncomingDataPackets(packets [][]byte) {
-	if len(packets) == 0 {
-		return
-	}
-	packetBuffers := make([]*buf.Buffer, 0, len(packets))
-	for _, packet := range packets {
-		if len(packet) == 0 {
-			continue
-		}
-		packetBuffers = append(packetBuffers, newDataPacketBuffer(c.dataPlane.incomingPacketHeadroom(), packet))
-	}
-	c.pushIncomingDataBuffers(packetBuffers)
 }
 
 func (c *clientSessionData) pushIncomingDataBuffers(packetBuffers []*buf.Buffer) {

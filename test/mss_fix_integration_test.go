@@ -1,6 +1,7 @@
 package test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	openvpn "github.com/sagernet/sing-openvpn"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 )
 
 func TestMSSFixClientServerDataPathIntegration(t *testing.T) {
@@ -134,7 +136,7 @@ func runMSSFixDataPathSession(t *testing.T, protocol string, cipher string, mssF
 		sourceAddress = configuration.LocalIPv4[0].Addr()
 		destinationAddress = netip.MustParseAddr("10.93.0.1")
 	}
-	packet := buildTCPSYNPacket(t, sourceAddress, destinationAddress, 65000)
+	packet := buildTCPSYNPacket(t, sourceAddress, destinationAddress, 40000, 443, 65000, 0)
 	receivedPacket := exchangeMSSFixPacket(t, server, client, packet, serverToClient)
 	assertTCPSYNMSS(t, receivedPacket, expectedMSS)
 	if !boundaryCases {
@@ -146,18 +148,14 @@ func runMSSFixDataPathSession(t *testing.T, protocol string, cipher string, mssF
 		assertTCPSYNMSS(t, receivedPacket, 65000)
 		return
 	}
-	fragmentedPacket := append([]byte{}, packet...)
-	binary.BigEndian.PutUint16(fragmentedPacket[6:8], 1)
-	fragmentedPacket[10] = 0
-	fragmentedPacket[11] = 0
-	binary.BigEndian.PutUint16(fragmentedPacket[10:12], internetChecksum(fragmentedPacket[:20]))
+	fragmentedPacket := header.IPv4(bytes.Clone(packet))
+	fragmentedPacket.SetFlagsFragmentOffset(0, 8)
+	fragmentedPacket.SetChecksum(^fragmentedPacket.CalculateChecksum())
 	receivedPacket = exchangeMSSFixPacket(t, server, client, fragmentedPacket, serverToClient)
 	assertTCPSYNMSS(t, receivedPacket, 65000)
-	firstFragmentPacket := append([]byte{}, packet...)
-	binary.BigEndian.PutUint16(firstFragmentPacket[6:8], 0x2000)
-	firstFragmentPacket[10] = 0
-	firstFragmentPacket[11] = 0
-	binary.BigEndian.PutUint16(firstFragmentPacket[10:12], internetChecksum(firstFragmentPacket[:20]))
+	firstFragmentPacket := header.IPv4(bytes.Clone(packet))
+	firstFragmentPacket.SetFlagsFragmentOffset(header.IPv4FlagMoreFragments, 0)
+	firstFragmentPacket.SetChecksum(^firstFragmentPacket.CalculateChecksum())
 	receivedPacket = exchangeMSSFixPacket(t, server, client, firstFragmentPacket, serverToClient)
 	assertTCPSYNMSS(t, receivedPacket, 65000)
 	incompletePacket := append(append([]byte{}, packet...), 0)
@@ -191,47 +189,6 @@ func exchangeMSSFixPacket(t *testing.T, server *openvpn.Server, client *openvpn.
 		t.Fatal(err)
 	}
 	return serverPacket.Payload
-}
-
-func buildTCPSYNPacket(t *testing.T, source netip.Addr, destination netip.Addr, segmentSize uint16) []byte {
-	t.Helper()
-	if source.Is4() && destination.Is4() {
-		return buildIPv4TCPSYNPacket(t, source, destination, 40000, 443, segmentSize, 0)
-	}
-	if !source.Is6() || !destination.Is6() {
-		t.Fatal("TCP SYN address families do not match")
-	}
-	const (
-		ipv6HeaderLength = 40
-		tcpHeaderLength  = 24
-	)
-	packet := make([]byte, ipv6HeaderLength+tcpHeaderLength)
-	packet[0] = 0x60
-	binary.BigEndian.PutUint16(packet[4:6], tcpHeaderLength)
-	packet[6] = 6
-	packet[7] = 64
-	sourceBytes := source.As16()
-	destinationBytes := destination.As16()
-	copy(packet[8:24], sourceBytes[:])
-	copy(packet[24:40], destinationBytes[:])
-	tcpSegment := packet[ipv6HeaderLength:]
-	binary.BigEndian.PutUint16(tcpSegment[0:2], 40000)
-	binary.BigEndian.PutUint16(tcpSegment[2:4], 443)
-	binary.BigEndian.PutUint32(tcpSegment[4:8], 1)
-	tcpSegment[12] = 6 << 4
-	tcpSegment[13] = 0x02
-	binary.BigEndian.PutUint16(tcpSegment[14:16], 65535)
-	tcpSegment[20] = 2
-	tcpSegment[21] = 4
-	binary.BigEndian.PutUint16(tcpSegment[22:24], segmentSize)
-	pseudoHeader := make([]byte, 40+len(tcpSegment))
-	copy(pseudoHeader[0:16], sourceBytes[:])
-	copy(pseudoHeader[16:32], destinationBytes[:])
-	binary.BigEndian.PutUint32(pseudoHeader[32:36], uint32(len(tcpSegment)))
-	pseudoHeader[39] = 6
-	copy(pseudoHeader[40:], tcpSegment)
-	binary.BigEndian.PutUint16(tcpSegment[16:18], internetChecksum(pseudoHeader))
-	return packet
 }
 
 func assertTCPSYNMSS(t *testing.T, packet []byte, expectedMSS uint16) {

@@ -1,6 +1,9 @@
 package openvpn
 
-import "github.com/sagernet/sing/common/buf"
+import (
+	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
+)
 
 type OutboundQueue interface {
 	WriteBuffers(buffers []*buf.Buffer)
@@ -8,8 +11,8 @@ type OutboundQueue interface {
 }
 
 func (s *Server) RouteOutbound(packet []byte) OutboundQueue {
-	destination, parsed := destinationFromIPPacket(packet)
-	if !parsed {
+	_, destination := header.IPAddresses(packet)
+	if !destination.IsValid() {
 		return nil
 	}
 	return s.routes.Lookup(destination).queue

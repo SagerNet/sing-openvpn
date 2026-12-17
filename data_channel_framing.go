@@ -1,6 +1,7 @@
 package openvpn
 
 import (
+	"bytes"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -54,12 +55,13 @@ func (f *dataChannelFraming) payloadOverhead() int {
 	return overhead
 }
 
-func (f *dataChannelFraming) Encode(payload []byte, fragmentSize int) ([][]byte, error) {
+func (f *dataChannelFraming) Encode(payload []byte, fragmentSize int, clamp mssClamp) ([][]byte, error) {
+	framedPayload := bytes.Clone(payload)
+	clamp.ApplyInPlace(framedPayload)
 	if f == nil {
-		return [][]byte{append([]byte{}, payload...)}, nil
+		return [][]byte{framedPayload}, nil
 	}
 
-	framedPayload := append([]byte{}, payload...)
 	switch f.compression.algorithm {
 	case compressionAlgorithmStub:
 		framedPayload = applyStubCompressionFrame(framedPayload, f.compression.swap)

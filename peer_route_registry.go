@@ -1,9 +1,10 @@
 package openvpn
 
 import (
-	"encoding/binary"
 	"net/netip"
 	"sync"
+
+	"github.com/sagernet/sing-tun/gtcpip/header"
 )
 
 type peerRoute struct {
@@ -73,8 +74,8 @@ func (r *peerRouteRegistry) LookupPackets(ipPackets [][]byte) []peerRouteLookup 
 	r.access.RLock()
 	defer r.access.RUnlock()
 	for i, ipPacket := range ipPackets {
-		destination, parsed := destinationFromIPPacket(ipPacket)
-		if !parsed {
+		_, destination := header.IPAddresses(ipPacket)
+		if !destination.IsValid() {
 			continue
 		}
 		lookups[i].destination = destination
@@ -90,9 +91,9 @@ func (r *peerRouteRegistry) LookupPackets(ipPackets [][]byte) []peerRouteLookup 
 func (r *peerRouteRegistry) SourcesOwnedBy(ipPackets [][]byte, session *tlsPeerSession) []peerSourceOwnership {
 	ownerships := make([]peerSourceOwnership, len(ipPackets))
 	for i, ipPacket := range ipPackets {
-		sourceAddress, parsed := sourceFromIPPacket(ipPacket)
+		sourceAddress := sourceFromIPPacket(ipPacket)
 		ownerships[i].sourceAddress = sourceAddress
-		ownerships[i].owned = parsed && session != nil && !(sourceAddress.Is6() && sourceAddress.IsLinkLocalUnicast())
+		ownerships[i].owned = sourceAddress.IsValid() && session != nil && !(sourceAddress.Is6() && sourceAddress.IsLinkLocalUnicast())
 	}
 	r.access.RLock()
 	defer r.access.RUnlock()
@@ -106,61 +107,10 @@ func (r *peerRouteRegistry) SourcesOwnedBy(ipPackets [][]byte, session *tlsPeerS
 	return ownerships
 }
 
-func sourceFromIPPacket(packet []byte) (netip.Addr, bool) {
-	if len(packet) == 0 {
-		return netip.Addr{}, false
+func sourceFromIPPacket(packet []byte) netip.Addr {
+	if header.IPPacketLength(packet) != len(packet) {
+		return netip.Addr{}
 	}
-	switch packet[0] >> 4 {
-	case 4:
-		if len(packet) < 20 {
-			return netip.Addr{}, false
-		}
-		headerLength := int(packet[0]&0x0f) * 4
-		if headerLength < 20 || headerLength > len(packet) {
-			return netip.Addr{}, false
-		}
-		totalLength := int(binary.BigEndian.Uint16(packet[2:4]))
-		if totalLength < headerLength || totalLength != len(packet) {
-			return netip.Addr{}, false
-		}
-		var sourceAddress [4]byte
-		copy(sourceAddress[:], packet[12:16])
-		return netip.AddrFrom4(sourceAddress), true
-	case 6:
-		if len(packet) < 40 {
-			return netip.Addr{}, false
-		}
-		payloadLength := int(binary.BigEndian.Uint16(packet[4:6]))
-		if payloadLength != len(packet)-40 {
-			return netip.Addr{}, false
-		}
-		var sourceAddress [16]byte
-		copy(sourceAddress[:], packet[8:24])
-		return netip.AddrFrom16(sourceAddress), true
-	default:
-		return netip.Addr{}, false
-	}
-}
-
-func destinationFromIPPacket(packet []byte) (netip.Addr, bool) {
-	if len(packet) == 0 {
-		return netip.Addr{}, false
-	}
-	switch packet[0] >> 4 {
-	case 4:
-		if len(packet) < 20 {
-			return netip.Addr{}, false
-		}
-		var destAddress [4]byte
-		copy(destAddress[:], packet[16:20])
-		return netip.AddrFrom4(destAddress), true
-	case 6:
-		if len(packet) < 40 {
-			return netip.Addr{}, false
-		}
-		var destAddress [16]byte
-		copy(destAddress[:], packet[24:40])
-		return netip.AddrFrom16(destAddress), true
-	}
-	return netip.Addr{}, false
+	source, _ := header.IPAddresses(packet)
+	return source
 }
